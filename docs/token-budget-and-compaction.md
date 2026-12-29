@@ -1,4 +1,4 @@
-# Token budget and compaction
+# pyharn token budget and compaction
 
 Every agent iteration resends the whole conversation, so the cost of a turn
 grows with the square of the iteration count. The harness bounds that growth at
@@ -56,7 +56,7 @@ chat framing is not represented by a raw tokenizer count.
 Models without a compatible tokenizer start from chars/4 and **self-calibrate**:
 after each response the observed characters-per-reported-input-token ratio is
 clamped to [1.5, 8.0], smoothed (`TOKENIZER_CALIBRATION` smoothing factor 0.5)
-and persisted per provider/model in `.agent/tokenizer.json`. One odd response
+and persisted per provider/model in `<state>/tokenizer.json`. One odd response
 cannot skew later estimates, and a later process starts from the learned value
 instead of 4.0. Only the approximate tokenizer is re-based; an exact one
 already agrees with the provider. `TOKENIZER_CALIBRATION=0` keeps the fixed
@@ -72,10 +72,32 @@ many characters were omitted. A truncated JSON document is explicitly marked as
 no longer valid JSON, so the model cannot mistake the fragment for a complete
 result.
 
+Native repository tools enforce the same `TOOL_OUTPUT_MAX_CHARS` character cap
+themselves and append explicit truncation notices: `glob`/`grep` include an
+omitted-result count, grep excerpts clip long lines at 200 characters, ranged
+`read_file` reports whether output was clipped and the next `start_line`, and
+`git_diff` tells the model to narrow by `path`.
+
 Characters and tokens are different units: 4,000 characters is roughly 1,000
 tokens of English prose, fewer for code/JSON, more for non-Latin scripts. The
 character cap is applied where output is produced; the token cost is only known
 as part of the request estimate.
+
+## `/context` visibility
+
+`/context` prints a local token estimate for each request block — static system
+prompt, tool schemas, `AGENTS.md`, conversation history and tool outputs — using
+the active model's tokenizer/calibration. After the first provider response it
+also shows the latest reported usage, including cached-prompt fields when the
+provider supplies them (OpenAI-style `cached_tokens`, DeepSeek
+`prompt_cache_hit_tokens`, or `cache_read_input_tokens`). Estimates remain
+labelled as estimates and are never mixed into reported usage or daily
+accounting.
+
+`/context save [PATH]` atomically writes the exact last outgoing request body
+(default `<state>/context.json`) with `Authorization`, API-key/auth-token dict
+keys and credential-looking inline values redacted, and configured secret values
+from the environment replaced. The payload kept in memory is never mutated.
 
 ## Conversation history management
 
@@ -173,7 +195,7 @@ made visibly in the agent loop, not inside the SDK.
 ## Daily usage accounting
 
 `src/usage.py` counts requests and tokens per provider/model per day in
-`.agent/usage.json`, keyed by UTC date (matching providers that reset at
+`<state>/usage.json`, keyed by UTC date (matching providers that reset at
 midnight UTC). Two kinds of tokens are stored **separately**:
 
 - **reported** — accumulated from `response.usage`;

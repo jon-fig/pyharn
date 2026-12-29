@@ -1,4 +1,29 @@
-# Configuration reference
+# pyharn configuration reference
+
+## Workspace and state
+
+`--workspace PATH` (alias `-C PATH`) selects an existing directory. Relative
+paths are resolved against cwd and symlinks are resolved before use. Without a
+flag, cwd is selected; inside the pyharn source checkout, `<checkout>/workspace`
+is the safe development fallback and is created lazily at startup.
+
+State defaults to
+`${XDG_DATA_HOME:-~/.local/share}/pyharn/<workspace-slug>-<short-hash>/`.
+`PYHARN_STATE_DIR` overrides the entire state directory, including in tests.
+State must be outside the selected workspace. `<state>` below means that
+resolved directory. It holds session, memory, backup, model selection, usage,
+tokenizer calibration and optional `/context save` dumps. Writers create files on
+demand; importing config does not create any files or directories.
+
+Old `.agent/` and `workspace/memory.md` files are not migrated automatically.
+To retain old state, copy the desired files into the selected state directory
+before starting a session. `/cd PATH` switches runtime paths, saves the outgoing
+session, reloads the incoming `AGENTS.md` and restarts the tool server; model
+overrides and tokenizer/calibration caches are reset. With an exact
+`PYHARN_STATE_DIR` override, the initial workspace keeps that directory and
+additional workspaces in this REPL use `workspaces/<slug>-<hash>/` beneath it.
+The root `AGENTS.md` rules are capped at 200 lines / 8192 bytes; nested files are
+read only on demand.
 
 Everything is configured through environment variables, typically via a `.env`
 file copied from `.env.example`. Every value is read **once, at startup**:
@@ -53,7 +78,7 @@ bucket (never below a 400-token minimum input, with 200 tokens of headroom).
 | Variable | Default | Purpose |
 |---|---|---|
 | `TOOL_OUTPUT_MAX_CHARS` | `4000` | **Character** cap on one tool result as it enters history (middle-truncated). |
-| `MEMORY_MAX_CHARS` | `1200` | **Character** cap on the memory block in the system prompt (~300 tokens). |
+| `MEMORY_MAX_CHARS` | `1200` | Character cap for per-workspace notes returned on demand. |
 | `HISTORY_KEEP_EXCHANGES` | `2` | Recent tool exchanges replayed verbatim; older ones are collapsed. |
 | `AUTO_COMPACT` | on (`1`) | Enables automatic compaction on the request path. |
 | `AUTO_COMPACT_MIN_TURNS` | `2` | Eligibility starts at this many user turns. Legacy spelling `AUTOCOMPACT_AFTER_TURNS` is still accepted. |
@@ -69,11 +94,19 @@ bucket (never below a 400-token minimum input, with 200 tokens of headroom).
 | `DEDUPE_TOOL_CALLS` | `0` | By default identical calls re-execute (results can differ). `1`/`true`/`yes`/`on` replays the earlier result instead. |
 | `LLM_MAX_RETRIES` | `2` | Retries per response class in the agent loop (413 shrink, 429 wait, 5xx backoff). The OpenAI SDK itself is built with `max_retries=0`. |
 
+Native repository tools share `TOOL_OUTPUT_MAX_CHARS` for their result caps:
+`glob` defaults to 200 results and `grep` to 100 (both capped at 1,000), grep
+excerpts cap at 200 characters, `read_file` caps each numbered response at the
+output limit, and `git_diff` truncates with a narrow-by-path notice. Text tools
+reject binary/null files and files over 4 MiB; inventories cap at 4 MiB / 50,000
+paths, and Git/`rg` subprocesses have a 10-second timeout. `apply_patch` edits
+one file per call atomically and never overwrites on a preimage mismatch.
+
 ## Usage accounting and tokenizer calibration
 
 | Variable | Default | Purpose |
 |---|---|---|
-| `TOKENIZER_CALIBRATION` | on (`1`) | Learns chars/token ratios for the approximate tokenizer from provider-reported prompt tokens; stored in `.agent/tokenizer.json`. `0` keeps the fixed chars/4 estimate. |
+| `TOKENIZER_CALIBRATION` | on (`1`) | Learns chars/token ratios for the approximate tokenizer from provider-reported prompt tokens; stored in `<state>/tokenizer.json`. `0` keeps the fixed chars/4 estimate. |
 | `TOKENIZER_<SANITIZED_MODEL_ID>` | *(none)* | Explicit tokenizer spec for one model, e.g. `TOKENIZER_MINIMAXAI_MINIMAX_M3_1_FLASH=hf:some/repo`. |
 | `TOKENIZER_MAP` | *(none)* | JSON object of `fnmatch` pattern → tokenizer spec, e.g. `{"qwen/*": "tiktoken:cl100k_base"}`. |
 | `TOKENIZER_DEFAULT` | *(none)* | Fallback tokenizer spec for all other models. |
@@ -81,7 +114,7 @@ bucket (never below a 400-token minimum input, with 200 tokens of headroom).
 Specs: `tiktoken:<encoding>`, `approx[:chars_per_token]`, `hf:<repo>`,
 `file:<path>`. The `hf:`/`file:` forms need the optional `tokenizers` package;
 without it they degrade to the approximate tokenizer. There is no usage-related
-configuration beyond this: counters live in `.agent/usage.json` and reset
+configuration beyond this: counters live in `<state>/usage.json` and reset
 automatically at midnight UTC.
 
 ## MCP server configuration and timeouts
@@ -125,4 +158,5 @@ Note that `workspace/` is **not** a security boundary by itself; see
 | `--list-models` | Print the provider's catalogue and exit. |
 | `--list-providers` | Print configured providers and exit. |
 | `--debug-tokens` | Enable token logging for this run. |
-| `--no-session` | Start empty; do not load or save `.agent/session.json` for this process. |
+| `--no-session` | Start empty; do not load or save `<state>/session.json` for this process. |
+| `--workspace PATH`, `-C PATH` | Select the target workspace. |

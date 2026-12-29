@@ -68,7 +68,7 @@ Notes:
   instead of a 401 from the wrong host.
 - Switching providers with `--provider` or `/provider` keeps the conversation;
   the next turn simply uses the new endpoint. Each provider remembers its own
-  active model in `.agent/models.json`.
+  active model in `<state>/models.json` (the external per-workspace state directory).
 
 ## Model selection and discovery
 

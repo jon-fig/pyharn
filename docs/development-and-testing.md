@@ -1,4 +1,12 @@
-# Development and testing
+# pyharn development and testing
+
+The console entrypoint is `pyharn = src.main:main`. An editable tool install
+(`uv tool install -e .`) can use the existing `src` package without renaming it.
+Use `pyharn -C /path/to/repo` to select a workspace.
+
+For tests or scratch runs, set `PYHARN_STATE_DIR` to a temporary directory outside
+the workspace. Harness state otherwise lives in the XDG per-workspace data
+directory, not the checkout's `.agent/`. Existing state is not auto-migrated.
 
 ## Setting up
 
@@ -74,13 +82,16 @@ Run one test module with
 | `tests/test_mcp_lifecycle.py` | Bridge lifecycle: startup failure reporting, dead-bridge replacement, truncation |
 | `tests/test_provider_retries.py` | 413 compaction retry, 429 retry-after waiting, bounded 5xx backoff |
 | `tests/test_readline_editing.py` | Line-editing import behaviour in the REPL |
+| `tests/test_repo_tools.py` | Native glob/grep/read_file/apply_patch/git behavior, containment, truncation and failure paths |
 | `tests/test_session_safety.py` | `--no-session` never loads, saves or clears the real session file |
+| `tests/test_runtime_paths.py` | Side-effect-free config import, CLI workspace selection, dev fallback, external state and resolved path guards |
 | `tests/test_tokenization.py` | Tokenizer resolution, explicit specs, fallbacks, caching |
 | `tests/test_tool_call_parsing.py` | Native, bare-JSON and MiniMax text tool-call parsing |
 | `tests/test_tool_output_truncation.py` | Middle truncation, including the truncated-JSON marker |
 | `tests/test_unified_env.py` | Server resolution from the active environment **plus a live-server check** that both Python tools and the package query use the harness interpreter |
 | `tests/test_usage_guard.py` | The projected daily usage guard (RPD/TPD) |
 | `tests/test_usage_report.py` | Normalisation of provider-reported token usage |
+| `tests/test_workspace_context.py` | AGENTS.md caps/static prefix, on-demand memory, `/mem`, live `/cd`, `/context` breakdown/redaction |
 
 ## MCP integration tests
 
@@ -126,4 +137,4 @@ them. Add durable dependencies to `pyproject.toml` instead.
 - `tests/test_config_defaults.py` cross-checks defaults against `.env.example`,
   so changing a default means updating both.
 - Best-effort writers (usage, calibration, session) must treat a read-only
-  `.agent/` directory as non-fatal; the existing tests assert this.
+  state directory as non-fatal; the existing tests assert this.

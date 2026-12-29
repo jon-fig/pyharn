@@ -1,9 +1,27 @@
-# Custom Python AI Agent Harness
+# pyharn
 
 A local, single-process coding agent with no external orchestration. It runs an
-OpenAI-compatible chat model in a tool loop, where every filesystem and Python
-operation is served by an [MCP](https://modelcontextprotocol.io) server scoped
-to `workspace/`.
+OpenAI-compatible chat model in a tool loop with native repository tools and an
+[MCP](https://modelcontextprotocol.io) server for Python execution.
+
+**Execution is workspace-oriented, not sandboxed.** In trusted/local mode,
+Python tools run with the host user's filesystem and network access. File-tool
+path checks are not OS isolation; use an external sandbox launcher when needed.
+
+## Workspace and state
+
+Run `pyharn --workspace /path/to/repo` (or `pyharn -C /path/to/repo`).
+Explicit paths must already be directories. Without a flag, pyharn uses the
+current directory; from inside this source checkout it instead uses
+`<checkout>/workspace`, created only at runtime startup.
+
+Harness-owned files live outside the workspace in
+`${XDG_DATA_HOME:-~/.local/share}/pyharn/<workspace-slug>-<short-hash>/`.
+Set `PYHARN_STATE_DIR` to override that directory (it must be outside the
+workspace). Session, memory, memory backup, model selection, usage, tokenizer
+calibration and `/context` dumps use this directory, called `<state>` below.
+Existing checkout `.agent/` and `workspace/memory.md` files are not automatically
+migrated or deleted.
 
 ## What it does
 
@@ -11,26 +29,31 @@ to `workspace/`.
   Together, DeepSeek, Mistral, a self-hosted vLLM/LM Studio server, or any other
   OpenAI-compatible API, selected with a base URL, key and model. Switching
   providers or models at runtime keeps the conversation.
-- **Agentic coding loop** — read/write/list files, run Python code or files,
-  install packages (with your approval), and keep persistent memory, all driven
-  by tool calls with argument validation and self-correcting error messages.
-- **Token discipline** — a model-aware token estimate, history compaction,
-  tool-output truncation, pre-flight refusals, provider rate-limit pacing,
-  413/429/5xx handling, and daily usage accounting where limits are published.
+- **Repository-aware coding loop** — native `glob`/`grep`, ranged `read_file`,
+  strict `apply_patch`, read-only `git_status`/`git_diff`, root `AGENTS.md` rules,
+  and on-demand per-workspace memory. Python code/files and new-file writes use
+  MCP; package installs require your approval. Argument validation and
+  self-correcting errors apply throughout.
+- **Token discipline** — a model-aware token estimate, `/context` block breakdown
+  with redacted request export, history compaction, tool-output truncation,
+  pre-flight refusals, provider rate-limit pacing, 413/429/5xx handling, and
+  daily usage accounting where limits are published.
+- **Live workspace switching** — `/cd` validates before switching, persists the
+  outgoing session, reloads the incoming state/`AGENTS.md`, and restarts MCP.
 - **Session persistence** — conversation history, model choices, usage counters
-  and learned tokenizer ratios survive a restart under `.agent/`.
+   and learned tokenizer ratios survive a restart under `<state>/`.
 
 ## Architecture in one paragraph
 
 `src/main.py` runs the REPL and calls `run_agent` in `src/agent.py` for each
-turn. The agent builds a system prompt (static text + capped memory), measures
+turn. The agent builds a system prompt (static text + capped root `AGENTS.md`), measures
 the complete request with a model-aware tokenizer (`src/budget.py`,
 `src/tokenization.py`), compacts older tool exchanges when it exceeds the
 configured threshold, checks the daily usage guard (`src/usage.py`), and sends
 the request through an OpenAI-compatible client (`src/llm_client.py`, endpoint
 resolved by `src/providers.py`, limits by `src/models.py`). Tool calls are
 executed over a stdio MCP bridge (`src/mcp_client.py`) or handled in-process
-(`save_memory`, `python_environment_info`), and results are appended to the
+(repository and memory tools, `python_environment_info`), and results are appended to the
 history until the model answers in prose. Details:
 [docs/architecture.md](docs/architecture.md).
 
@@ -46,6 +69,7 @@ the package target and the package query are all the same uv-managed `.venv`.
 
 ```bash
 uv sync --locked                         # Windows and POSIX
+uv run pyharn --help
 ```
 
 Copy `.env.example` to `.env` (`Copy-Item .env.example .env` in PowerShell,
@@ -74,6 +98,9 @@ Then start with the environment's interpreter:
 
 | Command | Effect |
 |---|---|
+| `/cd PATH` | Save the current session and switch workspace (relative to the active workspace) |
+| `/mem [show\|add TEXT\|clear]` | Inspect or change the current workspace's external notes |
+| `/context [save [PATH]]` | Inspect estimated token blocks and reported usage, or export the last outgoing body |
 | `/model` | Show the active provider, model, usage and bundled options |
 | `/model list` | Query the provider's catalogue over `GET /models` |
 | `/model <id\|alias\|#>` | Switch model (`/model 20b`, or a number from the last list) |
@@ -89,7 +116,7 @@ CLI flags: `--provider <name>`, `--model <id>`, `--list-models`,
 
 `--no-session` disables both loading and saving: the run starts empty, `/clear`
 does not delete the saved file, and exiting does not overwrite it. Use it for
-diagnostics or a scratch conversation; the existing `.agent/session.json` is
+diagnostics or a scratch conversation; the existing `<state>/session.json` is
 left byte-for-byte untouched.
 
 ## Providers
@@ -110,9 +137,14 @@ overrides: [docs/providers-and-models.md](docs/providers-and-models.md).
   collapsed, auto-compaction fires against the complete request, and 413/429/5xx
   are handled with provider-specific hints. See
   [docs/token-budget-and-compaction.md](docs/token-budget-and-compaction.md).
-- **Memory** — `save_memory` appends capped, atomic notes to
-  `workspace/memory.md`, injected into the system prompt each turn; the
-  previous version is backed up to `.agent/memory.bak` before every save.
+- **Workspace context** — root `AGENTS.md` is loaded once per activation and
+  appended after the byte-stable static prompt (capped at 200 lines / 8 KB);
+  nested rules are opt-in. `/context` reports estimated tokens by block plus
+  reported usage/cache hits and can save a redacted request dump.
+- **Memory** — `memory_save` appends capped, atomic notes to
+  `<state>/memory.md`; `memory_read` retrieves them on demand (never injected
+  automatically). `/mem show|add|clear` manages the same external notes; the
+  previous version is backed up to `<state>/memory.bak` before every save.
 - **MCP tooling** — tools are discovered at runtime from the server, filtered
   and compressed for the wire, with package installs gated by an explicit
   terminal prompt. See [docs/tools-and-mcp.md](docs/tools-and-mcp.md).
@@ -124,13 +156,12 @@ overrides: [docs/providers-and-models.md](docs/providers-and-models.md).
 
 ```
 .
-├── .agent/                 # session.json, models.json, usage.json, tokenizer.json
 ├── .env.example
 ├── docs/                   # the documentation described below
 ├── pyproject.toml          # direct dependencies and optional data extra
 ├── uv.lock                 # full resolved dependency graph
 ├── tests/                  # unittest suite
-├── workspace/              # working directory: the agent's files + memory.md
+├── workspace/              # lazy development-checkout workspace (no harness state)
 └── src/
     ├── main.py             # CLI, slash commands, provider/model switching
     ├── agent.py            # tool loop, pacing, retries, text tool-call fallbacks
@@ -144,9 +175,15 @@ overrides: [docs/providers-and-models.md](docs/providers-and-models.md).
     ├── mcp_client.py       # stdio MCP bridge with output truncation
     ├── environment.py      # environment diagnostic + approved uv package install
     ├── approval.py         # harness-enforced yes/no before a mutating call
-    ├── memory.py           # capped, atomic memory writer
+    ├── memory.py           # capped, atomic external notes + /mem helper
+    ├── repo_tools.py       # bounded native glob/grep/read/patch/git tools
+    ├── native_tools.py     # native tool schemas and dispatch table
+    ├── repo_context.py     # capped root AGENTS.md loader
+    ├── context_view.py     # /context estimates and redacted request dump
+    ├── workspace.py        # validated live /cd transition helper
     ├── session.py          # persisted conversation history
-    └── config.py           # paths, .env loading, every tunable
+    ├── paths.py            # pure workspace/state path resolution
+    └── config.py           # explicit runtime initialization, .env, tunables
 ```
 
 ## Known limitations
