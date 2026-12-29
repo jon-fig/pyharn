@@ -134,7 +134,6 @@ ALIASES_BY_PROVIDER: dict[str, dict[str, str]] = {
 
 # Previous versions stored the single Groq choice here. It is still read for
 # Groq when models.json has no entry, so an upgrade does not forget the model.
-_LEGACY_STATE_FILE = config.ROOT_DIR / ".agent" / "model.txt"
 
 # Runtime overrides for this process only; the persisted copy is models.json.
 _override: dict[str, str] = {}
@@ -186,7 +185,7 @@ def active(provider: str | None = None) -> str:
 
     if key == "groq":
         try:
-            legacy = _LEGACY_STATE_FILE.read_text(encoding="utf-8").strip()
+            legacy = (config.STATE_DIR / "model.txt").read_text(encoding="utf-8").strip()
         except OSError:
             legacy = ""
         if legacy:

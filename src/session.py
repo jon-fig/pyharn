@@ -9,7 +9,7 @@ cost. Keeping it on disk means a restart does not lose context, and that
 import json
 import time
 
-from src.config import SESSION_FILE
+from src import config
 
 # Normal launches load and save the conversation. A `--no-session` launch turns
 # both off at this boundary, so no caller (the REPL, /compact, /clear or the exit
@@ -33,10 +33,10 @@ def load_session() -> list:
     """Returns the saved messages, or [] when there is none or it is unreadable."""
     if not _enabled:
         return []
-    if not SESSION_FILE.exists():
+    if not config.SESSION_FILE.exists():
         return []
     try:
-        data = json.loads(SESSION_FILE.read_text(encoding="utf-8"))
+        data = json.loads(config.SESSION_FILE.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return []
 
@@ -48,20 +48,20 @@ def save_session(messages: list) -> None:
     """Writes the history atomically: a crash mid-write keeps the previous file."""
     if not _enabled:
         return
-    SESSION_FILE.parent.mkdir(parents=True, exist_ok=True)
+    config.SESSION_FILE.parent.mkdir(parents=True, exist_ok=True)
     payload = {
         "version": 1,
         "saved_at": time.time(),
         "messages": messages,
     }
-    temporary = SESSION_FILE.with_suffix(".tmp")
+    temporary = config.SESSION_FILE.with_suffix(".tmp")
     temporary.write_text(
         json.dumps(payload, ensure_ascii=False, default=str), encoding="utf-8"
     )
-    temporary.replace(SESSION_FILE)
+    temporary.replace(config.SESSION_FILE)
 
 
 def clear_session_file() -> None:
     if not _enabled:
         return
-    SESSION_FILE.unlink(missing_ok=True)
+    config.SESSION_FILE.unlink(missing_ok=True)

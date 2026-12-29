@@ -30,7 +30,6 @@ import time
 from dataclasses import dataclass
 
 from src import config, models, providers
-from src.config import USAGE_FILE
 from src.usage_report import TokenUsage
 
 
@@ -74,7 +73,7 @@ def _key(model_id: str, provider: str | None = None) -> str:
 def _read() -> dict:
     """Counters for today only; anything else is treated as empty."""
     try:
-        data = json.loads(USAGE_FILE.read_text(encoding="utf-8"))
+        data = json.loads(config.USAGE_FILE.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return {}
     if not isinstance(data, dict) or data.get("date") != _today():
@@ -85,13 +84,13 @@ def _read() -> dict:
 
 def _write(entries: dict) -> None:
     try:
-        USAGE_FILE.parent.mkdir(parents=True, exist_ok=True)
-        temporary = USAGE_FILE.with_suffix(".tmp")
+        config.USAGE_FILE.parent.mkdir(parents=True, exist_ok=True)
+        temporary = config.USAGE_FILE.with_suffix(".tmp")
         temporary.write_text(
             json.dumps({"date": _today(), "models": entries}, indent=2),
             encoding="utf-8",
         )
-        os.replace(temporary, USAGE_FILE)
+        os.replace(temporary, config.USAGE_FILE)
     except OSError:
         # Accounting is best-effort: a read-only .agent/ must not break the turn.
         pass

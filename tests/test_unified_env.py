@@ -127,9 +127,14 @@ class UnifiedRuntimeTestCase(unittest.TestCase):
     def setUpClass(cls):
         from src.mcp_client import MCPToolBridge
 
+        temporary = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(temporary.cleanup)
+        workspace = mock.patch.object(config, "WORKSPACE_DIR", Path(temporary.name))
+        workspace.start()
+        cls.addClassCleanup(workspace.stop)
         cls.bridge = MCPToolBridge(
             command=config.MCP_SERVER_COMMAND,
-            args=list(config.MCP_SERVER_ARGS),
+            args=["--dir", str(config.WORKSPACE_DIR), "--python-path", config.MCP_PYTHON],
             cwd=str(config.WORKSPACE_DIR),
             startup_timeout=config.MCP_STARTUP_TIMEOUT,
             call_timeout=120.0,

@@ -29,7 +29,10 @@ class SessionSafetyTestCase(unittest.TestCase):
         self.path.write_text(json.dumps(self.saved), encoding="utf-8")
         self.original = self.path.read_bytes()
 
-        patcher = mock.patch.object(session, "SESSION_FILE", self.path)
+        startup = mock.patch.object(main_module.config, "initialize_runtime")
+        startup.start()
+        self.addCleanup(startup.stop)
+        patcher = mock.patch.object(session.config, "SESSION_FILE", self.path)
         patcher.start()
         self.addCleanup(patcher.stop)
         session.set_session_enabled(True)

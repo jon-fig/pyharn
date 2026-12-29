@@ -4,6 +4,7 @@ import os
 import sys
 from pathlib import Path
 from dotenv import dotenv_values
+from src.paths import resolve_paths
 
 _CONFIG_ERRORS: list[str] = []
 
@@ -86,25 +87,38 @@ def _load_env(path: Path) -> None:
 
 
 _load_env(ENV_FILE)
-WORKSPACE_DIR = ROOT_DIR / "workspace"
-# Memory lives inside the workspace so the agent's own tools can read it; the
-# harness writes it directly (it is not an MCP call). Conversation history stays
-# outside the workspace so the agent cannot rewrite it.
-MEMORY_FILE = WORKSPACE_DIR / "memory.md"
-SESSION_FILE = ROOT_DIR / ".agent" / "session.json"
-# Last known-good memory, written before every save. The agent can clobber
-# memory.md with write_file; this copy is the way back.
-MEMORY_BACKUP = SESSION_FILE.parent / "memory.bak"
-# Per-model daily request/token counters (Groq's RPD and TPD are per day).
-USAGE_FILE = SESSION_FILE.parent / "usage.json"
-# Active model per provider, as {"nvidia": "vendor/model", ...}. Keeping it in
-# one file means switching providers does not overwrite the other's choice.
-MODEL_STATE_FILE = SESSION_FILE.parent / "models.json"
+def _set_paths(paths):
+    global WORKSPACE_DIR, STATE_DIR, MEMORY_FILE, SESSION_FILE
+    global MEMORY_BACKUP, USAGE_FILE, MODEL_STATE_FILE, CALIBRATION_FILE
+    WORKSPACE_DIR, STATE_DIR = paths.workspace, paths.state
+    MEMORY_FILE = STATE_DIR / "memory.md"
+    SESSION_FILE = STATE_DIR / "session.json"
+    MEMORY_BACKUP = STATE_DIR / "memory.bak"
+    USAGE_FILE = STATE_DIR / "usage.json"
+    MODEL_STATE_FILE = STATE_DIR / "models.json"
+    CALIBRATION_FILE = STATE_DIR / "tokenizer.json"
 
-# Ensure workspace and memory exist
-WORKSPACE_DIR.mkdir(exist_ok=True)
-if not MEMORY_FILE.exists():
-    MEMORY_FILE.write_text("# Agent Memory\n")
+
+# Provisional read-only defaults for library consumers. Validate only at startup:
+# a CLI workspace may differ from cwd, including its relationship to state.
+_set_paths(resolve_paths(source_root=ROOT_DIR, validate=False))
+
+
+def initialize_runtime(workspace=None, *, state_dir=None):
+    """Resolve startup paths and lazily create only the dev workspace fallback.
+
+    State files/directories are created by their writers, never by importing config.
+    Call once before using models, sessions, memory, or starting the MCP bridge.
+    """
+    global MCP_SERVER_ARGS
+    paths = resolve_paths(workspace, source_root=ROOT_DIR, state_dir=state_dir)
+    if paths.create_workspace:
+        paths.workspace.mkdir(exist_ok=True)
+    _set_paths(paths)
+    MCP_SERVER_ARGS = _CUSTOM_MCP_SERVER_ARGS or [
+        "--dir", str(WORKSPACE_DIR), "--python-path", MCP_PYTHON,
+    ]
+    return paths
 
 # LLM Configurations
 # LLM_PROVIDER is any OpenAI-compatible provider name: a built-in preset
@@ -204,7 +218,8 @@ def resolve_mcp_server_command() -> str:
 
 
 MCP_SERVER_COMMAND = os.getenv("MCP_SERVER_COMMAND") or resolve_mcp_server_command()
-MCP_SERVER_ARGS = _json_list("MCP_SERVER_ARGS", []) or [
+_CUSTOM_MCP_SERVER_ARGS = _json_list("MCP_SERVER_ARGS", [])
+MCP_SERVER_ARGS = _CUSTOM_MCP_SERVER_ARGS or [
     "--dir", str(WORKSPACE_DIR),
     "--python-path", MCP_PYTHON,
 ]
@@ -252,8 +267,8 @@ LLM_MAX_RETRIES = _number("LLM_MAX_RETRIES", 2, int)
 # discovery endpoint should not hold up the REPL for the completion timeout.
 MODEL_DISCOVERY_TIMEOUT = _number("MODEL_DISCOVERY_TIMEOUT", 20.0, float)
 
-# Enforced before a request is built: one tool result, the memory block, and how
-# many recent tool exchanges are replayed verbatim. TOOL_OUTPUT_MAX_CHARS is a
+# Enforced before a request is built: one tool result, the on-demand memory
+# cap, and how many recent tool exchanges are replayed verbatim. TOOL_OUTPUT_MAX_CHARS is a
 # *character* cap applied where tool output enters history; it is not a token
 # limit and does not have to equal MAX_OUTPUT_TOKENS.
 TOOL_OUTPUT_MAX_CHARS = _number("TOOL_OUTPUT_MAX_CHARS", 4000, int)

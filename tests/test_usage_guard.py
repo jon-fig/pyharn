@@ -18,7 +18,7 @@ class UsageGuardTestCase(unittest.TestCase):
         self._directory = tempfile.TemporaryDirectory()
         self.addCleanup(self._directory.cleanup)
         self.usage_file = Path(self._directory.name) / "usage.json"
-        patcher = mock.patch.object(usage, "USAGE_FILE", self.usage_file)
+        patcher = mock.patch.object(usage.config, "USAGE_FILE", self.usage_file)
         patcher.start()
         self.addCleanup(patcher.stop)
 

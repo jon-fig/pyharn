@@ -170,7 +170,11 @@ def _handle_provider(argument: str, provider: str) -> str:
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Custom Python AI agent harness")
+    parser = argparse.ArgumentParser(description="pyharn — workspace-oriented Python agent")
+    parser.add_argument(
+        "--workspace", "-C", metavar="PATH",
+        help="target directory (default: cwd; source checkout: workspace/)",
+    )
     parser.add_argument(
         "--debug-tokens",
         action="store_true",
@@ -211,7 +215,8 @@ def main():
 
     try:
         config.validate_config()
-    except ValueError as exc:
+        config.initialize_runtime(args.workspace)
+    except (ValueError, OSError) as exc:
         raise SystemExit(f"[Configuration Error] {exc}")
 
     try:
@@ -253,7 +258,8 @@ def main():
     key_source = endpoint.api_key_source or ("not required" if endpoint.local else "missing")
 
     print("==================================================")
-    print("🤖 Custom Python AI Agent Harness Initialized")
+    print("🤖 pyharn Initialized")
+    print(f"Workspace: {config.WORKSPACE_DIR}")
     print(f"Provider: {endpoint.label} ({endpoint.name}) | {providers.redact_url(endpoint.base_url)}")
     print(f"Auth: {key_source} | model: {active_model}")
     print(f"Budget: {_budget_line(provider)} | history: {history}")

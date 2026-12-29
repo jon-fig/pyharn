@@ -10,7 +10,8 @@ its size is a recurring token cost: the writer caps it at ``MEMORY_MAX_CHARS``
 
 import os
 
-from src.config import MEMORY_BACKUP, MEMORY_FILE, MEMORY_MAX_CHARS
+from src import config
+from src.config import MEMORY_MAX_CHARS
 
 HEADER = "# Agent Memory"
 MAX_NOTE_CHARS = 400
@@ -18,7 +19,7 @@ MAX_NOTE_CHARS = 400
 
 def _read() -> str:
     try:
-        return MEMORY_FILE.read_text(encoding="utf-8")
+        return config.MEMORY_FILE.read_text(encoding="utf-8")
     except OSError:
         return ""
 
@@ -42,8 +43,8 @@ def backup_current() -> bool:
     if not content.strip():
         return False
     try:
-        MEMORY_BACKUP.parent.mkdir(parents=True, exist_ok=True)
-        MEMORY_BACKUP.write_text(content, encoding="utf-8")
+        config.MEMORY_BACKUP.parent.mkdir(parents=True, exist_ok=True)
+        config.MEMORY_BACKUP.write_text(content, encoding="utf-8")
         return True
     except OSError:
         return False
@@ -88,10 +89,10 @@ def save_memory(memory: str) -> str:
         backup_current()
 
     try:
-        MEMORY_FILE.parent.mkdir(parents=True, exist_ok=True)
-        temporary = MEMORY_FILE.with_suffix(".md.tmp")
+        config.MEMORY_FILE.parent.mkdir(parents=True, exist_ok=True)
+        temporary = config.MEMORY_FILE.with_suffix(".md.tmp")
         temporary.write_text(rendered, encoding="utf-8")
-        os.replace(temporary, MEMORY_FILE)
+        os.replace(temporary, config.MEMORY_FILE)
     except OSError as exc:
         return f"Error writing memory file: {exc}"
 
