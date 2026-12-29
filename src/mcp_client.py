@@ -407,6 +407,13 @@ _bridge: MCPToolBridge | None = None
 _bridge_lock = threading.Lock()
 
 
+def restart_bridge():
+    with _bridge_lock:
+        if _bridge is not None:
+            _bridge.close()
+    return get_bridge()
+
+
 def get_bridge() -> MCPToolBridge:
     """Returns the process-wide MCP bridge, starting the server on first use."""
     global _bridge

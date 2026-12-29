@@ -7,8 +7,7 @@ that growth in check at the four points that matter:
 
 * the tool surface - a filtered, compressed presentation of the server's schemas
   (Stages 1-2);
-* the system prompt - short, with persistent memory loaded once per turn and
-  placed after the static block (Stages 3 and 6);
+* the system prompt - short, with workspace rules after the static block;
 * tool output - capped at the MCP bridge (Stage 4, see src/mcp_client.py);
 * history - old tool exchanges collapsed (Stage 5, see src/budget.py);
 * the request itself - bounded output, pacing against the provider's own
@@ -24,28 +23,16 @@ import types
 import uuid
 from pathlib import Path
 
-from src import config, environment, models, native_tools, providers, tokenization, usage
+from src import config, context_view, environment, models, native_tools, providers, repo_context, tokenization, usage
 from src.budget import build_payload, compact_history, maybe_auto_compact
-from src.config import LLM_MAX_RETRIES, MEMORY_MAX_CHARS
+from src.config import LLM_MAX_RETRIES
 from src.llm_client import get_llm_client
-from src.memory import backup_current, load_memory, save_memory
+from src.memory import save_memory
 from src.usage_report import TokenUsage
 
-# Harness state (memory) is not a file/exec operation, so it stays in-process even
-# though every filesystem and Python tool is served over MCP.
+# Harness state is not a file/exec operation, so it stays in-process. The old
+# save_memory alias remains callable without being advertised beside memory_save.
 HARNESS_TOOL_SCHEMAS = [
-    {
-        "type": "function",
-        "function": {
-            "name": "save_memory",
-            "description": "Save a short note, preference or insight to persistent memory.",
-            "parameters": {
-                "type": "object",
-                "properties": {"memory": {"type": "string"}},
-                "required": ["memory"],
-            },
-        },
-    },
     {
         "type": "function",
         "function": {
@@ -99,11 +86,10 @@ SHORT_DESCRIPTIONS = {
 MAX_DESCRIPTION_CHARS = 90
 
 # Stage 3: role, sandbox scope, and the two rules that prevent token blowups.
-SYSTEM_PROMPT = """You are an autonomous coding and data-science agent working in a sandboxed workspace served by MCP tools.
-Tool paths are relative to the workspace root; run_python_code and run_python_file run in the same virtualenv, and Python code starts in the workspace directory.
-Use read_file / list_directory for text files; use run_python_code or run_python_file for anything involving datasets.
-Never read_file a CSV or other dataset: inspect it with pandas and print only what you need.
-After write_file, do not read the file back to verify; run it instead.
+SYSTEM_PROMPT = """You are a coding agent. Paths are relative to the active workspace; Python executes with host privileges in trusted/local mode.
+Follow the supplied AGENTS.md project rules. Read nested AGENTS.md on demand when working in subdirectories.
+Locate code with glob/grep, read targeted line ranges with read_file, edit minimally with apply_patch, and review with git_diff/git_status. Reserve write_file for new files.
+Use memory_read/memory_save only when requested or genuinely relevant, not every turn.
 If an import fails, call python_environment_info or list_installed_packages before retrying; install_package asks the user first, so say why the package is needed.
 Issue independent tool calls together in one response.
 Reply with a short summary of what you did and what is left."""
@@ -298,12 +284,6 @@ def get_tooling():
         if path_problem:
             return path_problem
 
-        # memory.md is inside the workspace, so the agent's own write_file can
-        # replace everything it has saved. Keep the previous copy first.
-        if name == "write_file" and _touches_memory(arguments):
-            if backup_current():
-                print("[Agent Info] Backed up memory.md to .agent/memory.bak before overwriting.")
-
         if name == "install_package":
             # Never a pass-through: validation, the global-interpreter refusal, the
             # user's approval and the post-install import check all happen inside.
@@ -338,17 +318,6 @@ _JSON_TYPES = {
     "array": list,
     "object": dict,
 }
-
-
-def _touches_memory(arguments: dict) -> bool:
-    """True when a filesystem tool targets the memory file by any usual key."""
-    for key in ("file_path", "path", "filename", "name"):
-        value = arguments.get(key)
-        if isinstance(value, str):
-            normalized = value.replace("\\", "/").rstrip("/")
-            if normalized.split("/")[-1] == config.MEMORY_FILE.name:
-                return True
-    return False
 
 
 # Tools whose path argument must already exist. write_file is absent on purpose:
@@ -544,15 +513,7 @@ def _validate_arguments(name: str, parameters: dict | None, arguments: dict) -> 
 
 
 def build_system_prompt() -> str:
-    """Stage 6: memory is read once per turn, capped, and kept after the static block.
-
-    Placing it after the constant text keeps the cacheable prefix byte-identical
-    across iterations, and providers exclude cached tokens from rate limits.
-    """
-    memory = load_memory().strip()
-    if len(memory) > MEMORY_MAX_CHARS:
-        memory = memory[:MEMORY_MAX_CHARS] + "\n…[memory truncated]"
-    return f"{SYSTEM_PROMPT}\n\n--- Persistent Memory ---\n{memory or '(empty)'}"
+    return SYSTEM_PROMPT + ("\n\n--- AGENTS.md ---\n" + repo_context.rules if repo_context.rules else "")
 
 
 def _message_dict(message) -> dict:
@@ -894,6 +855,7 @@ def _request_completion(
             kwargs["tool_choice"] = "auto"
 
         try:
+            context_view.capture(kwargs)
             response, headers = _create_completion(client, **kwargs)
         except Exception as exc:
             status = getattr(exc, "status_code", None)
@@ -962,6 +924,7 @@ def _request_completion(
             raise
         else:
             token_usage = TokenUsage.from_response(response)
+            context_view.reported = token_usage
             _note_rate_limit(model_key, headers)
             _log_usage(approx, token_usage, headers, model_key)
             # Learn this model's real chars/token ratio from the provider's own
@@ -1015,7 +978,7 @@ def run_agent(user_prompt: str, messages: list, provider: str | None = None) -> 
     # Append the new user message to the history
     messages.append({"role": "user", "content": user_prompt})
 
-    # Stage 6: load memory once per turn instead of once per iteration.
+    # Keep the root rules fixed across the turn.
     system_prompt = build_system_prompt()
 
     # The server's default REPL session persists across turns; reset it so code

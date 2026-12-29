@@ -24,7 +24,8 @@ try:
 except ImportError:  # pragma: no cover - Windows console editing stays native
     pass
 
-from src import config, models, providers, usage
+from src import agent, config, context_view, memory, models, providers, repo_context, usage
+from src.workspace import WorkspaceSwitcher
 from src.agent import AgentError, run_agent
 from src.budget import compact_history, estimate_tokens
 from src.llm_client import list_models
@@ -36,6 +37,9 @@ from src.session import (
 )
 
 HELP = """Commands:
+  /cd PATH          switch workspace and resume its session
+  /mem              show notes; /mem add TEXT or /mem clear
+  /context          token breakdown; /context save [PATH] exports last request
   /model            show the active model, provider and bundled options
   /model list       ask the provider for its catalogue (GET /models)
   /model <id|#>     switch model (id, alias, or a number from /model list)
@@ -253,6 +257,9 @@ def main():
             raise SystemExit(f"--model: {exc}")
 
     messages = [] if args.no_session else load_session()
+    switcher = WorkspaceSwitcher()
+    repo_context.load_rules()
+    context_view.reset()
     history = _describe(messages, provider)
     active_model = models.active(provider)
     key_source = endpoint.api_key_source or ("not required" if endpoint.local else "missing")
@@ -277,6 +284,25 @@ def main():
             continue
 
         command = user_input.lower()
+        verb, _, argument = user_input.partition(" ")
+        if verb.lower() == "/cd":
+            print(switcher.switch(argument.strip(), messages))
+            continue
+        if verb.lower() in ("/mem", "/context"):
+            try:
+                if verb.lower() == "/mem":
+                    print(memory.memory_command(argument))
+                elif not argument:
+                    schemas = agent.get_tooling()[0] if context_view.request is None else []
+                    print(context_view.describe(agent.SYSTEM_PROMPT, repo_context.rules, schemas,
+                                                messages, provider, models.active(provider)))
+                elif argument.split(maxsplit=1)[0] == "save":
+                    print(context_view.save(argument.partition(" ")[2].strip() or None))
+                else:
+                    print("Usage: /context [save [PATH]]")
+            except (OSError, ValueError) as exc:
+                print(f"{verb}: {exc}")
+            continue
 
         if command in ("exit", "quit"):
             print("\nShutting down agent harness. See you later!")
@@ -287,6 +313,7 @@ def main():
             continue
 
         if command == "/clear":
+            context_view.reset()
             before = _describe(messages, provider)
             messages.clear()
             clear_session_file()

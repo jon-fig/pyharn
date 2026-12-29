@@ -1,11 +1,10 @@
 """
 Persistent memory: a capped, human-readable note file.
 
-The file lives in ``workspace/memory.md``, so the agent can open it with its own
-tools, but the harness is the only writer (``save_memory`` is an in-process tool,
-not an MCP call). Memory is injected into the system prompt on every request, so
-its size is a recurring token cost: the writer caps it at ``MEMORY_MAX_CHARS``
-(~300 tokens) by dropping the oldest notes, never by cutting a note in half.
+The file lives in the external runtime state directory. ``save_memory`` is an
+in-process tool, not an MCP call. Memory is read on demand, never injected into
+every request. The writer caps it at ``MEMORY_MAX_CHARS`` (~300 tokens) by
+dropping the oldest notes, never by cutting a note in half.
 """
 
 import os
@@ -35,9 +34,7 @@ def _render(notes: list[str]) -> str:
 def backup_current() -> bool:
     """Copies the memory file aside before something else rewrites it.
 
-    The agent can overwrite ``memory.md`` with its own ``write_file``, which would
-    silently destroy everything it had learned. The backup is the way back: copy
-    ``.agent/memory.bak`` over ``workspace/memory.md``.
+    The backup lives beside memory.md in the runtime state directory.
     """
     content = _read()
     if not content.strip():
@@ -56,14 +53,29 @@ def load_memory() -> str:
     notes = _notes(content)
     if not notes:
         return HEADER + "\n"
-    return _render(notes)
+    return _render(notes)[:MEMORY_MAX_CHARS]
+
+
+def memory_command(argument):
+    action, _, note = argument.strip().partition(" ")
+    action = action.lower()
+    if action in ("", "show"):
+        return load_memory() if _notes(_read()) else "No saved notes."
+    if action == "add":
+        return save_memory(note)
+    if action == "clear" and not note:
+        if _read().strip() and not backup_current():
+            return "Could not back up memory; notes left unchanged."
+        config.MEMORY_FILE.unlink(missing_ok=True)
+        return "Workspace notes cleared."
+    return "Usage: /mem [show | add TEXT | clear]"
 
 
 def save_memory(memory: str) -> str:
     """Appends one note, keeping the file capped and the header intact.
 
     Writes atomically (temp file + os.replace): a crash mid-write must not leave a
-    truncated memory behind, since it would be replayed on every request.
+    truncated memory behind, since the notes are read on demand.
     """
     note = " ".join(str(memory or "").split())
     if not note:

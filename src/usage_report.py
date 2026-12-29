@@ -46,6 +46,14 @@ def _as_int(value: Any) -> int | None:
     return max(number, 0)
 
 
+def _first_int(*values: Any) -> int | None:
+    for value in values:
+        number = _as_int(value)
+        if number is not None:
+            return number
+    return None
+
+
 @dataclass(frozen=True)
 class TokenUsage:
     """Provider-reported input/output/total/cached/reasoning tokens."""
@@ -138,9 +146,17 @@ class TokenUsage:
 
         total_tokens = _as_int(_get(data, "total_tokens"))
 
-        cached_tokens = _as_int(_get(prompt_details, "cached_tokens"))
-        if cached_tokens is None:
-            cached_tokens = _as_int(_get(data, "cached_tokens"))
+        # Providers name prompt-cache hits differently: OpenAI-compatible APIs
+        # use cached_tokens (usually nested under prompt_tokens_details), while
+        # DeepSeek/gateways expose prompt_cache_hit_tokens or
+        # cache_read_input_tokens.
+        cached_tokens = _first_int(
+            _get(prompt_details, "cached_tokens"),
+            _get(prompt_details, "cache_read_input_tokens"),
+            _get(data, "cached_tokens"),
+            _get(data, "prompt_cache_hit_tokens"),
+            _get(data, "cache_read_input_tokens"),
+        )
 
         reasoning_tokens = _as_int(_get(completion_details, "reasoning_tokens"))
         if reasoning_tokens is None:
