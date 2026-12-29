@@ -1,4 +1,5 @@
 import json
+import os
 import shutil
 import subprocess
 import tempfile
@@ -46,6 +47,62 @@ class RepoTest(unittest.TestCase):
         self.assertIn("a.py", limited)
         self.assertIn("truncated", limited)
         self.assertNotIn("z.py", limited)
+
+    @unittest.skipUnless(shutil.which("git"), "requires git")
+    def test_include_ignored_and_empty_path_normalization(self):
+        self.git("init")
+        self.write(".gitignore", "ignored.log\nbuild/\nnode_modules/\n")
+        exclude = self.root / ".git" / "info" / "exclude"
+        exclude.parent.mkdir(parents=True, exist_ok=True)
+        exclude.write_text("excluded.md\n", encoding="utf-8")
+        for name in ("normal.py", "ignored.log", "excluded.md", "build/out.py",
+                     "node_modules/pkg/no.py", "ignored.bin"):
+            content = "NEEDLE\0" if name.endswith(".bin") else "NEEDLE\n"
+            if content.endswith("\0"):
+                self.write(name, content[:-1])
+                (self.root / name).write_bytes(b"NEEDLE\0")
+            else:
+                self.write(name, content)
+        self.write(".git/secret.txt", "NEEDLE\n")
+        (self.root.parent / "outside.txt").write_text("NEEDLE\n", encoding="utf-8")
+        (self.root / "escape").symlink_to(self.root.parent, target_is_directory=True)
+        try:
+            os.mkfifo(self.root / "named.pipe")
+        except (AttributeError, OSError):
+            pass
+
+        default = tools.glob("**/*")
+        self.assertIn("normal.py", default)
+        for hidden in ("ignored.log", "excluded.md", "build/out.py",
+                       "node_modules/pkg/no.py", "secret.txt", "outside.txt"):
+            self.assertNotIn(hidden, default)
+
+        included = tools.glob("**/*", include_ignored=True)
+        for visible in ("normal.py", "ignored.log", "excluded.md", "build/out.py",
+                        "node_modules/pkg/no.py"):
+            self.assertIn(visible, included)
+        self.assertNotIn("secret.txt", included)
+        self.assertNotIn("outside.txt", included)
+        self.assertNotIn("named.pipe", included)
+
+        self.assertEqual(tools.glob("*", path=""), tools.glob("*"))
+        self.assertEqual(tools.glob("*", path="   "), tools.glob("*"))
+        self.assertEqual(tools.grep("NEEDLE", path=""), tools.grep("NEEDLE"))
+        self.assertEqual(tools.grep("NEEDLE", path=" \t "), tools.grep("NEEDLE"))
+        ignored_search = tools.grep("NEEDLE", include_ignored=True)
+        self.assertIn("excluded.md", ignored_search)
+        self.assertIn("ignored.log", ignored_search)
+        self.assertIn("build/out.py", ignored_search)
+        self.assertIn("node_modules/pkg/no.py", ignored_search)
+        self.assertNotIn("ignored.bin", ignored_search)
+        self.assertNotIn("secret.txt", ignored_search)
+        self.assertNotIn("outside.txt", ignored_search)
+
+        self.assertIn("more results", tools.glob("**/*", include_ignored=True, max_results=1))
+        with patch("src.repo_tools.shutil.which", return_value=None), \
+             patch.object(tools, "MAX_PATHS", 2):
+            with self.assertRaisesRegex(ValueError, "inventory truncated"):
+                tools.glob("**/*", include_ignored=True)
 
     def test_search_fallback_and_clipped_line(self):
         self.write("a.py", "needle" * 70)

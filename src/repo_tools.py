@@ -13,6 +13,7 @@ from pathlib import Path
 from src import config
 
 SKIP = {".git", ".venv", "__pycache__", "node_modules", "build", "dist", "target"}
+ALWAYS_SKIP = {".git"}
 MAX_FILE = 4 * 1024 * 1024
 MAX_PATHS = 50000
 
@@ -76,25 +77,39 @@ def git_diff(path=None, staged=False):
                          *(["--cached"] if staged else []), "--", name])
 
 
-def _files(path):
+def _path_or_root(path):
+    """Empty/whitespace paths mean the workspace root, like an omitted path."""
+    if path is None or (isinstance(path, str) and not path.strip()):
+        return "."
+    return path
+
+
+def _files(path, include_ignored=False):
     root = _root()
     base = contained(path)
     if not base.exists():
         raise ValueError(f"missing path: {path}")
     if base.is_file():
+        parts = set(base.relative_to(root).parts)
+        if ALWAYS_SKIP & parts or (not include_ignored and not SKIP.isdisjoint(parts)):
+            return []
         return [base]
     if not base.is_dir():
         raise ValueError("expected directory or regular file")
     names = []
     if shutil.which("git") and _command(["git", "rev-parse", "--is-inside-work-tree"], 64)[0] == 0:
-        data = _git("ls-files", "-z", "--cached", "--others", "--exclude-standard",
-                    "--", base.relative_to(root).as_posix(), limit=MAX_FILE)
+        argv = ["ls-files", "-z", "--cached", "--others"]
+        if not include_ignored:
+            argv.append("--exclude-standard")
+        argv.extend(["--", base.relative_to(root).as_posix()])
+        data = _git(*argv, limit=MAX_FILE)
         if len(data) > MAX_FILE:
             raise ValueError("file inventory truncated; narrow path")
         names = [Path(os.fsdecode(item)) for item in data.split(b"\0") if item]
     else:
+        skip_dirs = ALWAYS_SKIP if include_ignored else SKIP
         for directory, dirs, files in os.walk(base):
-            dirs[:] = sorted(d for d in dirs if d not in SKIP)
+            dirs[:] = sorted(d for d in dirs if d not in skip_dirs)
             names.extend(Path(directory, f).relative_to(root) for f in files)
             if len(names) > MAX_PATHS:
                 raise ValueError("file inventory truncated; narrow path")
@@ -103,8 +118,18 @@ def _files(path):
     paths = []
     for name in sorted(set(names)):
         p = root / name
-        if SKIP.isdisjoint(name.parts) and p.resolve().is_relative_to(root) and p.is_file():
-            paths.append(p)
+        if not ALWAYS_SKIP.isdisjoint(name.parts):
+            continue
+        if not include_ignored and not SKIP.isdisjoint(name.parts):
+            continue
+        try:
+            if not p.resolve().is_relative_to(root):
+                continue
+            if not stat.S_ISREG(p.stat().st_mode):
+                continue
+        except OSError:
+            continue
+        paths.append(p)
     return paths
 
 
@@ -142,11 +167,12 @@ class _Rows:
         return "\n".join(self.rows) or "(no matches)"
 
 
-def glob(pattern, path=".", max_results=200):
+def glob(pattern, path=".", max_results=200, include_ignored=False):
     _pattern(pattern)
+    path = _path_or_root(path)
     rows = _Rows(max_results)
     root = _root()
-    for p in _files(path):
+    for p in _files(path, include_ignored=include_ignored):
         name = p.relative_to(root).as_posix()
         if _matches(name, pattern):
             rows.add(name)
@@ -163,15 +189,17 @@ def _text(p):
     return data.decode("utf-8")
 
 
-def grep(pattern, path=".", file_glob=None, case_sensitive=True, max_results=100):
+def grep(pattern, path=".", file_glob=None, case_sensitive=True, max_results=100,
+         include_ignored=False):
     if file_glob:
         _pattern(file_glob)
+    path = _path_or_root(path)
     try:
         regex = re.compile(pattern, 0 if case_sensitive else re.IGNORECASE)
     except re.error as exc:
         raise ValueError(f"invalid regex: {exc}") from exc
     rows = _Rows(max_results)
-    files = _files(path)
+    files = _files(path, include_ignored=include_ignored)
     rg = shutil.which("rg")
     names = [p.relative_to(_root()).as_posix() for p in files]
     names = [n for n in names if not file_glob or _matches(n, file_glob)]

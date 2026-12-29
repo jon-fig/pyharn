@@ -20,8 +20,8 @@ PATCH = {"type": "object", "required": ["op", "path", "hunks"],
                         "hunks": {"type": "array", "items": HUNK}}}
 
 SCHEMAS = [
-    schema("glob", "Find files by workspace-relative wildcard.", {"pattern": S, "path": S, "max_results": I}, ["pattern"]),
-    schema("grep", "Search text by regex.", {"pattern": S, "path": S, "file_glob": S, "case_sensitive": B, "max_results": I}, ["pattern"]),
+    schema("glob", "Find files by workspace-relative wildcard; include_ignored also searches ignored paths except .git.", {"pattern": S, "path": S, "max_results": I, "include_ignored": B}, ["pattern"]),
+    schema("grep", "Search text by regex; include_ignored also searches ignored paths except .git.", {"pattern": S, "path": S, "file_glob": S, "case_sensitive": B, "max_results": I, "include_ignored": B}, ["pattern"]),
     schema("read_file", "Read numbered UTF-8 lines (inclusive, 1-based).", {"file_path": S, "start_line": I, "end_line": I}, ["file_path"]),
     schema("apply_patch", "Edit one file. Sorted original line starts; old/new are exact text including line endings. Delete matches entire file.", {"patch": PATCH}, ["patch"]),
     schema("git_status", "Workspace Git status.", {}),

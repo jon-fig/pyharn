@@ -48,6 +48,24 @@ class ContextTest(unittest.TestCase):
             self.assertTrue(prompt.startswith(agent.SYSTEM_PROMPT + "\n\n--- AGENTS.md ---\n"))
             self.assertEqual(prompt[:len(agent.SYSTEM_PROMPT)], agent.SYSTEM_PROMPT)
 
+    def test_static_prompt_names_exact_paths_and_stays_byte_stable(self):
+        self.assertIn("When the user names a file or folder", agent.SYSTEM_PROMPT)
+        self.assertIn("include_ignored=True", agent.SYSTEM_PROMPT)
+        self.assertEqual(agent.build_system_prompt(), agent.SYSTEM_PROMPT)
+        prompts = []
+        for root, rules in ((self.a, "rules A"), (self.b, "rules B")):
+            (root / "AGENTS.md").write_text(rules, encoding="utf-8")
+            config.initialize_runtime(root)
+            repo_context.load_rules()
+            prompt = agent.build_system_prompt()
+            self.assertTrue(prompt.startswith(agent.SYSTEM_PROMPT))
+            self.assertIn(rules, prompt)
+            prompts.append(prompt)
+        self.assertEqual(
+            prompts[0][:len(agent.SYSTEM_PROMPT)],
+            prompts[1][:len(agent.SYSTEM_PROMPT)],
+        )
+
     def test_memory_is_external_and_on_demand(self):
         self.assertIn("No saved", memory.memory_command(""))
         memory.memory_command("add special-note")

@@ -83,27 +83,36 @@ presentation:
 | `list_installed_packages` | Packages installed in the venv that runs agent code |
 | `list_python_environments` | Interpreters the tool server can use |
 | `install_package` | uv install into the agent venv, **only after user approval** |
-| `glob` | Native ignore-aware file discovery; sorted relative paths, `max_results` (default 200, capped 1,000), output-char cap and truncation notice |
-| `grep` | Native regex search with `path`, `file_glob`, `case_sensitive`, `max_results` (default 100, capped 1,000), 200-char line excerpts and truncation count |
+| `glob` | Native ignore-aware file discovery; sorted relative paths, `path` (empty means `.`), `max_results` (default 200, capped 1,000), `include_ignored` (default false), output-char cap and truncation notice |
+| `grep` | Native regex search with `path` (empty means `.`), `file_glob`, `case_sensitive`, `max_results` (default 100, capped 1,000), `include_ignored` (default false), 200-char line excerpts and truncation count |
 | `read_file` | Native numbered UTF-8 read with inclusive 1-based `start_line`/`end_line`; rejects binary/null/invalid-UTF-8 files |
 | `apply_patch` | Native strict preimage editor for one file (`create`/`update`/`delete`) with atomic replacement and structured JSON result/error |
 | `git_status` / `git_diff` | Native read-only Git inspection; `git_diff(path, staged)` supports path filtering and index mode |
 | `memory_read` / `memory_save` | Native on-demand access to external workspace notes (`save_memory` remains a callable compatibility alias) |
 | `python_environment_info` | Harness tool: interpreter, version, virtualenv, cwd, workspace, key package versions |
 
-Native tools work without the Python server. `glob(pattern, path=".", max_results=200)`
-uses `git ls-files --cached --others --exclude-standard` when the workspace is a
-Git checkout and `git` is available, otherwise a Python walk that skips `.git`,
-`.venv`, `__pycache__`, `node_modules`, `build`, `dist` and `target`. Results are
-sorted and capped by result count and `TOOL_OUTPUT_MAX_CHARS`, with an explicit
-omitted-results notice.
+Native tools work without the Python server. `glob(pattern, path=".",
+max_results=200, include_ignored=False)` uses `git ls-files --cached --others
+--exclude-standard` when the workspace is a Git checkout and `git` is available,
+otherwise a Python walk that skips `.git`, `.venv`, `__pycache__`,
+`node_modules`, `build`, `dist` and `target`. Results are sorted and capped by
+result count and `TOOL_OUTPUT_MAX_CHARS`, with an explicit omitted-results
+notice. Empty or whitespace-only `path` values mean the workspace root (`.`).
 
-`grep(pattern, path=".", file_glob=None, case_sensitive=True, max_results=100)`
-uses `rg -l -0` only to prefilter matching files in bounded batches when `rg` is
-on `PATH`, then applies Python regex matching so excerpts/ordering are identical
-to the fallback. Unsupported/failed `rg` runs, binary/invalid-UTF-8 files, and
-over-limit `rg` output fall back safely to Python scanning; files over 4 MiB are
-skipped. Lines over 200 characters are clipped with an omitted-character marker.
+Setting `include_ignored=True` on `glob` or `grep` bypasses Git ignore rules
+(`.gitignore` and `.git/info/exclude`), so ignored local notes such as
+`task.md` become discoverable. In that mode the default heavy directories
+(`.venv`, `__pycache__`, `node_modules`, `build`, `dist`, `target`) are searched
+too; only `.git/` itself remains excluded, along with symlink escapes,
+non-regular files and the usual inventory/result caps.
+
+`grep(pattern, path=".", file_glob=None, case_sensitive=True, max_results=100,
+include_ignored=False)` uses `rg -l -0` only to prefilter matching files in
+bounded batches when `rg` is on `PATH`, then applies Python regex matching so
+excerpts/ordering are identical to the fallback. Unsupported/failed `rg` runs,
+binary/invalid-UTF-8 files, and over-limit `rg` output fall back safely to
+Python scanning; files over 4 MiB are skipped. Lines over 200 characters are
+clipped with an omitted-character marker.
 
 `read_file(file_path, start_line=1, end_line=None)` returns a header with total
 lines, truncation state and the next `start_line` to request; empty or invalid
