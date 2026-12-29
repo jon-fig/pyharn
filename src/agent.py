@@ -24,7 +24,7 @@ import types
 import uuid
 from pathlib import Path
 
-from src import config, environment, models, providers, tokenization, usage
+from src import config, environment, models, native_tools, providers, tokenization, usage
 from src.budget import build_payload, compact_history, maybe_auto_compact
 from src.config import LLM_MAX_RETRIES, MEMORY_MAX_CHARS
 from src.llm_client import get_llm_client
@@ -268,12 +268,16 @@ def get_tooling():
     # Imported lazily so importing this module never pays the server startup cost.
     from src.mcp_client import get_bridge
 
-    bridge = get_bridge()
+    try:
+        server_schemas = get_bridge().openai_schemas()
+    except (RuntimeError, OSError) as exc:
+        print(f"[Tools] MCP unavailable; using native tools: {exc}")
+        server_schemas = []
     schemas = [
         _present_schema(schema)
-        for schema in bridge.openai_schemas()
-        if schema["function"]["name"] in KEEP_TOOLS
-    ] + HARNESS_TOOL_SCHEMAS
+        for schema in server_schemas
+        if schema["function"]["name"] in KEEP_TOOLS - native_tools.HANDLERS.keys()
+    ] + HARNESS_TOOL_SCHEMAS + native_tools.SCHEMAS
     parameters_by_name = {
         schema["function"]["name"]: schema["function"].get("parameters") or {}
         for schema in schemas
@@ -282,11 +286,10 @@ def get_tooling():
     def dispatch(name, arguments):
         # Enforce the filter on the call path too: hiding a tool from the schema
         # does not stop a hallucinated call from reaching the server.
-        if name not in KEEP_TOOLS and name not in HARNESS_TOOL_MAP:
+        if name not in parameters_by_name and name not in HARNESS_TOOL_MAP:
             return f"Error: tool '{name}' is not enabled in this harness."
 
         arguments = arguments if isinstance(arguments, dict) else {}
-        _strip_sandbox_prefix(arguments)
         problem = _validate_arguments(name, parameters_by_name.get(name), arguments)
         if problem:
             return problem
@@ -307,11 +310,19 @@ def get_tooling():
             # The model asking in prose does not install anything.
             return environment.install_package(arguments)
         if name in HARNESS_TOOL_MAP:
-            return HARNESS_TOOL_MAP[name](**arguments)
+            try:
+                return HARNESS_TOOL_MAP[name](**arguments)
+            except (TypeError, ValueError, OSError, RuntimeError) as exc:
+                return f"Error: {name}: {exc}"
 
         missing = _missing_path_error(name, arguments)
         if missing:
             return missing
+        if name in native_tools.HANDLERS:
+            try:
+                return native_tools.HANDLERS[name](**arguments)
+            except (ValueError, OSError, TypeError, RuntimeError, re.error, TimeoutError) as exc:
+                return f"Error: {name}: {exc}"
         # Resolved per call so a bridge that died mid-turn is replaced instead of
         # failing every later tool call in the turn.
         return get_bridge().call(name, arguments)
@@ -327,26 +338,6 @@ _JSON_TYPES = {
     "array": list,
     "object": dict,
 }
-
-
-def _strip_sandbox_prefix(arguments: dict) -> None:
-    """Drops a redundant leading 'workspace/' from path arguments.
-
-    The MCP server is started with --dir pointing at the workspace, so a path is
-    already relative to it. Models see the word "workspace" in the system prompt
-    and call write_file("workspace/notes.md"), which the server resolves under its
-    own root and lands in workspace/workspace/notes.md. The prefix is meaningless
-    to the server, so removing it keeps every file in the workspace the user sees.
-    """
-    for key in ("file_path", "directory_path"):
-        value = arguments.get(key)
-        if not isinstance(value, str):
-            continue
-        text = value.replace("\\", "/")
-        while text.startswith("./"):
-            text = text[2:]
-        if text == "workspace" or text.startswith("workspace/"):
-            arguments[key] = text[len("workspace"):].lstrip("/")
 
 
 def _touches_memory(arguments: dict) -> bool:
