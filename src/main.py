@@ -187,8 +187,8 @@ def main():
     parser.add_argument(
         "--provider",
         help=(
-            "OpenAI-compatible provider to use for this run (groq, nvidia, openai, "
-            "openrouter, together, deepseek, mistral, cerebras, fireworks, "
+            "OpenAI-compatible provider to use for this run (groq, nvidia, gemini, "
+            "openai, openrouter, together, deepseek, mistral, cerebras, fireworks, "
             "perplexity, ollama, or any custom name)"
         ),
     )

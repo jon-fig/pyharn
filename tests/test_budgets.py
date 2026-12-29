@@ -7,7 +7,7 @@ from unittest import mock
 from src import config, models
 
 # Prefixes whose values could leak in from the real environment or .env.
-_BUDGET_PREFIXES = ("NVIDIA_", "GROQ_", "OLLAMA_", "MODEL_", "CUSTOM_", "OPENAI_")
+_BUDGET_PREFIXES = ("NVIDIA_", "GROQ_", "GEMINI_", "OLLAMA_", "MODEL_", "CUSTOM_", "OPENAI_")
 
 
 class BudgetTestCase(unittest.TestCase):
@@ -44,10 +44,56 @@ class BudgetTestCase(unittest.TestCase):
         # min(MAX_INPUT_TOKENS, context - output, TPM - output - framing margin).
         self.assertEqual(budget.max_input_tokens, 6500)
         self.assertEqual(budget.rate_limits.tpm, 8_000)
-        self.assertEqual(budget.rate_limits.rpm, 30)
-        self.assertEqual(budget.rate_limits.rpd, 1_000)
+        self.assertEqual(budget.rate_limits.rpm, 10)
+        self.assertEqual(budget.rate_limits.rpd, 100)
         self.assertEqual(budget.rate_limits.tpd, 200_000)
         self.assertEqual(budget.source, "bundled")
+
+    def test_all_bundled_groq_presets_use_current_free_limits(self):
+        expected = {
+            "openai/gpt-oss-120b": (8_000, 10, 100, 200_000, 131_072),
+            "openai/gpt-oss-20b": (8_000, 10, 100, 200_000, 131_072),
+            "qwen/qwen3.8-27b": (8_000, 10, 100, 200_000, None),
+            "openai/gpt-oss-safeguard-20b": (2_000, 3, 100, 200_000, 131_072),
+        }
+        for model_id, values in expected.items():
+            with self.subTest(model=model_id):
+                spec = models.spec_for(model_id, "groq")
+                self.assertIsNotNone(spec)
+                actual = (spec.tpm, spec.rpm, spec.rpd, spec.tpd, spec.context)
+                self.assertEqual(actual, values)
+                budget = models.request_budget(model_id, "groq")
+                self.assertEqual(
+                    (budget.rate_limits.tpm, budget.rate_limits.rpm,
+                     budget.rate_limits.rpd, budget.rate_limits.tpd,
+                     budget.context_window),
+                    values,
+                )
+
+    def test_gemini_catalog_metadata_and_unpublished_rate_limits(self):
+        os.environ["GEMINI_API_KEY"] = "test-key"
+        expected = {
+            "gemini-helium": (1_048_576, 65_536),
+            "gemini-3.8-flash": (1_048_576, 65_536),
+            "gemini-4-hydrogen": (1_048_576, 65_536),
+            "gemini-3.1-flash-lite": (None, None),
+        }
+        for model_id, (context, output) in expected.items():
+            with self.subTest(model=model_id):
+                spec = models.spec_for(model_id, "gemini")
+                self.assertIsNotNone(spec)
+                self.assertEqual(spec.context, context)
+                self.assertEqual(spec.max_output, output)
+                budget = models.request_budget(model_id, "gemini")
+                self.assertEqual(budget.context_window, context)
+                self.assertEqual(budget.source, "bundled")
+                self.assertFalse(budget.rate_limits.any)
+                if output is not None:
+                    self.assertEqual(budget.max_output_tokens, output)
+                else:
+                    self.assertEqual(budget.max_output_tokens, 1200)
+        self.assertIn("gemini-3.8-flash", models.table("gemini"))
+        self.assertIn("rate limits unset", models.table("gemini"))
 
     def test_unknown_provider_has_no_rate_limits(self):
         budget = models.request_budget("some/model", "nvidia")

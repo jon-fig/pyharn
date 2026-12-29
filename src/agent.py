@@ -535,8 +535,9 @@ def _message_dict(message) -> dict:
     }
     calls = getattr(message, "tool_calls", None)
     if calls:
-        normalised["tool_calls"] = [
-            {
+        normalised["tool_calls"] = []
+        for call in calls:
+            entry = {
                 "id": getattr(call, "id", ""),
                 "type": "function",
                 "function": {
@@ -544,8 +545,10 @@ def _message_dict(message) -> dict:
                     "arguments": getattr(getattr(call, "function", None), "arguments", "{}"),
                 },
             }
-            for call in calls
-        ]
+            extra = getattr(call, "extra_content", None)
+            if extra is not None:
+                entry["extra_content"] = extra
+            normalised["tool_calls"].append(entry)
     return normalised
 
 

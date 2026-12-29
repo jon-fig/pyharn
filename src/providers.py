@@ -85,6 +85,13 @@ PRESETS: dict[str, ProviderPreset] = {
         "deepseek-ai/deepseek-v4.1-flash",
         ("NVIDIA_API_KEY", "NVIDIA_NIM_API_KEY"),
     ),
+    "gemini": ProviderPreset(
+        "gemini",
+        "Google Gemini",
+        "https://generativelanguage.googleapis.com/v1beta/openai/",
+        "gemini-3.8-flash",
+        ("GEMINI_API_KEY",),
+    ),
     "openai": ProviderPreset(
         "openai",
         "OpenAI",
@@ -170,6 +177,7 @@ ALIASES = {
     "open-router": "openrouter",
     "together-ai": "together",
     "deep-seek": "deepseek",
+    "google": "gemini",
 }
 
 GENERIC_BASE_URL_ENVS = ("AI_BASE_URL", "LLM_BASE_URL")

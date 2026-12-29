@@ -10,7 +10,7 @@ from unittest import mock
 from src import usage
 from src.usage_report import TokenUsage
 
-MODEL = "openai/gpt-oss-120b"  # bundled: 1,000 RPD / 200,000 TPD on Groq
+MODEL = "openai/gpt-oss-120b"  # bundled: 100 RPD / 200,000 TPD on Groq
 
 
 class UsageGuardTestCase(unittest.TestCase):
@@ -67,7 +67,7 @@ class UsageGuardTestCase(unittest.TestCase):
         self.assertIsNotNone(usage.guard(MODEL, "groq", projected_tokens=100))
 
     def test_guard_blocks_a_projected_request_over_the_daily_limit(self):
-        reason = usage.guard(MODEL, "groq", projected_requests=1001)
+        reason = usage.guard(MODEL, "groq", projected_requests=101)
         self.assertIsNotNone(reason)
         self.assertIn("daily request limit", reason)
 
@@ -118,7 +118,7 @@ class UsageGuardTestCase(unittest.TestCase):
     def test_describe_shows_usage_against_published_limits(self):
         usage.record(MODEL, TokenUsage(total=150), provider="groq")
         text = usage.describe(MODEL, "groq")
-        self.assertIn("/1,000 requests", text)
+        self.assertIn("/100 requests", text)
         self.assertIn("/200,000 tokens", text)
 
     def test_describe_reports_billable_tokens(self):

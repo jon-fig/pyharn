@@ -122,8 +122,8 @@ def initialize_runtime(workspace=None, *, state_dir=None):
 
 # LLM Configurations
 # LLM_PROVIDER is any OpenAI-compatible provider name: a built-in preset
-# (groq, nvidia, openai, openrouter, together, deepseek, mistral, cerebras,
-# fireworks, perplexity, ollama) or an arbitrary name configured with
+# (groq, nvidia, gemini, openai, openrouter, together, deepseek, mistral,
+# cerebras, fireworks, perplexity, ollama) or an arbitrary name configured with
 # NAME_BASE_URL / NAME_API_KEY / NAME_MODEL. See src/providers.py.
 LLM_PROVIDER = os.getenv("LLM_PROVIDER", "ollama").lower()
 OLLAMA_BASE_URL = os.getenv("OLLAMA_BASE_URL", "http://localhost:11434/v1")

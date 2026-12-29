@@ -10,6 +10,7 @@ else (Groq's free-tier limits, Ollama's local context) is optional metadata.
 |---|---|---|
 | `groq` | `https://api.groq.com/openai/v1` | `openai/gpt-oss-120b` |
 | `nvidia` | `https://integrate.api.nvidia.com/v1` | `deepseek-ai/deepseek-v4.1-flash` |
+| `gemini` | `https://generativelanguage.googleapis.com/v1beta/openai/` | `gemini-3.8-flash` |
 | `openai` | `https://api.openai.com/v1` | `gpt-4o-mini` |
 | `openrouter` | `https://openrouter.ai/api/v1` | `openrouter/auto` |
 | `together` | `https://api.together.xyz/v1` | `meta-llama/Llama-3.3-70B-Instruct-Turbo` |
@@ -66,6 +67,9 @@ Notes:
 - A legacy `OPENAI_API_KEY=gsk_…` value is still accepted as a Groq key, and a
   Groq key mistakenly pointed at the `openai` preset produces an explicit error
   instead of a 401 from the wrong host.
+- Gemini uses `GEMINI_API_KEY` (also respecting the generic `AI_API_KEY`
+  fallback when Gemini is the active provider). `GEMINI_BASE_URL` and
+  `GEMINI_MODEL` can override the preset endpoint and default model.
 - Switching providers with `--provider` or `/provider` keeps the conversation;
   the next turn simply uses the new endpoint. Each provider remembers its own
   active model in `<state>/models.json` (the external per-workspace state directory).
@@ -115,19 +119,38 @@ input ceiling is similarly clamped by the remaining room, never below
 safety margin. Local providers use `OLLAMA_MAX_INPUT_TOKENS` (default 32,000)
 because Ollama has no per-minute ceiling, only a context window.
 
-## Bundled model limits
+## Bundled model limits and catalog
 
-Only Groq's published free-tier numbers are bundled (`GROQ_MODELS` in
-`src/models.py`). Groq applies its limits **per model, per organization** —
+Groq's free-plan numbers are bundled (`GROQ_MODELS` in `src/models.py`) as of
+December 14, 2026. Groq applies its limits **per model, per organization** —
 every coding model gets its own bucket, so switching models is the only way to
-get more throughput; a smaller model does not give a bigger budget.
+get more throughput; a smaller model does not give a bigger budget. Limits are
+organization-level and can change; verify the exact caps for your organization
+at <https://console.groq.com/settings/limits>.
 
 | Model | TPM | RPM | RPD | TPD | Context |
 |---|---|---|---|---|---|
-| `openai/gpt-oss-120b` | 8,000 | 30 | 1,000 | 200,000 | 131,072 |
-| `openai/gpt-oss-20b` | 8,000 | 30 | 1,000 | 200,000 | 131,072 |
-| `qwen/qwen3.8-27b` | 8,000 | 30 | 1,000 | 200,000 | (unknown) |
-| `openai/gpt-oss-safeguard-20b` | 2,000 | 3 | 1,000 | 200,000 | 131,072 |
+| `openai/gpt-oss-120b` | 8,000 | 10 | 100 | 200,000 | 131,072 |
+| `openai/gpt-oss-20b` | 8,000 | 10 | 100 | 200,000 | 131,072 |
+| `qwen/qwen3.8-27b` | 8,000 | 10 | 100 | 200,000 | (unknown) |
+| `openai/gpt-oss-safeguard-20b` | 2,000 | 3 | 100 | 200,000 | 131,072 |
+
+Gemini's OpenAI-compatible catalog bundles context and default output metadata
+(`GEMINI_MODELS` in `src/models.py`) but no rate limits, because free-tier
+caps vary by project/tier:
+
+| Model | Context | Default max output | Bundled rate limits |
+|---|---|---|---|
+| `gemini-helium` | 1,048,576 (unified input+output) | 65,536 | unset |
+| `gemini-3.8-flash` | 1,048,576 | 65,536 (64K) | unset |
+| `gemini-4-hydrogen` | 1,048,576 (unified input+output) | 65,536 | unset |
+| `gemini-3.1-flash-lite` | (unknown; uses globals) | (unknown; uses globals) | unset |
+
+On Gemini 3/4 models reasoning cannot be disabled (`"none"`).
+`reasoning_effort="minimal"` is unsupported on `gemini-4-hydrogen`,
+`gemini-4-neon` and `gemini-4-carbon`; only `gemini-helium` and
+`gemini-3.1-flash-lite` accept it. The harness does not send `reasoning_effort`
+by default.
 
 Any other provider/model has no bundled limits and falls back to the global
 `MAX_INPUT_TOKENS` with no daily guard; the agent still reacts to the
@@ -150,6 +173,10 @@ provider's own 429 responses and rate-limit headers.
 - Providers differ in how they report usage (`prompt_tokens` vs
   `input_tokens`, nested details objects); `src/usage_report.py` normalises all
   of them into one value. Missing fields stay `None` and are never invented.
+- Gemini's multi-turn tool calling requires `extra_content.google.thought_signature`
+  on assistant `tool_calls`. The harness preserves `extra_content` verbatim in
+  session history, compaction and outgoing requests; providers that omit it get
+  no extra field.
 
 ## Limitations
 

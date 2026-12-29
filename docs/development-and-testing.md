@@ -81,8 +81,9 @@ Run one test module with
 | `tests/test_environment_tools.py` | `python_environment_info`, requirement parsing, import-name resolution, install approval flow |
 | `tests/test_mcp_lifecycle.py` | Bridge lifecycle: startup failure reporting, dead-bridge replacement, truncation |
 | `tests/test_provider_retries.py` | 413 compaction retry, 429 retry-after waiting, bounded 5xx backoff |
+| `tests/test_provider_compat.py` | Gemini preset/catalog metadata and `extra_content` thought-signature round-tripping |
 | `tests/test_readline_editing.py` | Line-editing import behaviour in the REPL |
-| `tests/test_repo_tools.py` | Native glob/grep/read_file/apply_patch/git behavior, containment, truncation and failure paths |
+| `tests/test_repo_tools.py` | Native glob/grep/read_file/apply_patch/git behavior, ignored-path search, empty path normalization, containment, truncation and failure paths |
 | `tests/test_session_safety.py` | `--no-session` never loads, saves or clears the real session file |
 | `tests/test_runtime_paths.py` | Side-effect-free config import, CLI workspace selection, dev fallback, external state and resolved path guards |
 | `tests/test_tokenization.py` | Tokenizer resolution, explicit specs, fallbacks, caching |

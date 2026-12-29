@@ -42,7 +42,7 @@ the file.
 
 | Variable | Default | Purpose |
 |---|---|---|
-| `LLM_PROVIDER` | `ollama` | Any OpenAI-compatible provider name: a preset (`groq`, `nvidia`, `openai`, `openrouter`, `together`, `deepseek`, `mistral`, `cerebras`, `fireworks`, `perplexity`, `ollama`) or an arbitrary custom name. Overridable per run with `--provider` or in the REPL with `/provider <name>`. |
+| `LLM_PROVIDER` | `ollama` | Any OpenAI-compatible provider name: a preset (`groq`, `nvidia`, `gemini`, `openai`, `openrouter`, `together`, `deepseek`, `mistral`, `cerebras`, `fireworks`, `perplexity`, `ollama`) or an arbitrary custom name. Overridable per run with `--provider` or in the REPL with `/provider <name>`. |
 | `NAME_BASE_URL` / `NAME_API_KEY` / `NAME_MODEL` | — | Provider-specific connection values, where `NAME` is the upper-cased provider name (e.g. `GROQ_API_KEY`, `NVIDIA_BASE_URL`, `MYHOST_MODEL`). Highest precedence. |
 | `AI_BASE_URL` | *(empty)* | Generic base URL for the active provider; also reads legacy `LLM_BASE_URL`. |
 | `AI_API_KEY` | *(empty)* | Generic API key; also reads `OPENAI_API_KEY`. A `gsk_…` value pointed at the `openai` preset is rejected with a hint. |
@@ -62,7 +62,7 @@ Precedence per value: `NAME_*` → `AI_*` → built-in preset. See
 | `MODEL_<TAG>_CONTEXT_WINDOW` | *(none)* | Context window for one model (`<TAG>` = model id upper-cased, non-alphanumerics → `_`). |
 | `NAME_MAX_INPUT_TOKENS` / `MODEL_<TAG>_MAX_INPUT_TOKENS` | *(none)* | Input ceiling override for a provider / model. |
 | `NAME_MAX_OUTPUT_TOKENS` / `MODEL_<TAG>_MAX_OUTPUT_TOKENS` | *(none)* | Output cap override for a provider / model. |
-| `NAME_TPM` / `NAME_RPM` / `NAME_RPD` / `NAME_TPD` | *(none)* | Rate-limit overrides for a provider; otherwise bundled metadata (Groq only) applies. |
+| `NAME_TPM` / `NAME_RPM` / `NAME_RPD` / `NAME_TPD` | *(none)* | Rate-limit overrides for a provider; otherwise bundled metadata (Groq free-plan limits; Gemini rate limits are unset) applies. |
 | `MAX_INPUT_TOKENS` | `6500` | Global input ceiling for the estimated request body. |
 | `MAX_OUTPUT_TOKENS` | `4000` | Generation cap requested from the model; clamped per model/provider. |
 | `OLLAMA_MAX_INPUT_TOKENS` | `32000` | Input budget for local providers (no per-minute ceiling). |

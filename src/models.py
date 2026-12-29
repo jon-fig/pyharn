@@ -28,11 +28,17 @@ from src import config, providers
 class ModelSpec:
     id: str
     label: str
-    tpm: int  # tokens per minute (input + output, cached tokens excluded)
-    rpm: int  # requests per minute
-    rpd: int  # requests per day
-    tpd: int  # tokens per day
+    tpm: int | None  # tokens per minute (input + output, cached tokens excluded)
+    rpm: int | None  # requests per minute
+    rpd: int | None  # requests per day
+    tpd: int | None  # tokens per day
     context: int | None = None
+    max_output: int | None = None  # default output cap published by the provider
+
+    @property
+    def max_output_tokens(self) -> int | None:
+        """Alias matching RequestBudget's attribute name."""
+        return self.max_output
 
 
 @dataclass(frozen=True)
@@ -94,28 +100,51 @@ class RequestBudget:
         )
 
 
-# Published free-tier limits (console.groq.com/docs/rate-limits). All three
-# coding models share the same 8K TPM / 200K TPD bucket - a smaller model does
-# not buy more room, but each model gets its own bucket.
+# Groq free-plan limits updated December 14, 2026
+# (https://console.groq.com/docs/rate-limits). Limits are per model, per
+# organization: verify the exact caps for your organization at
+# https://console.groq.com/settings/limits before relying on them.
 GROQ_MODELS: dict[str, ModelSpec] = {
     "openai/gpt-oss-120b": ModelSpec(
-        "openai/gpt-oss-120b", "gpt-oss-120b (strongest)", 8_000, 30, 1_000, 200_000, 131_072
+        "openai/gpt-oss-120b", "gpt-oss-120b (strongest)", 8_000, 10, 100, 200_000, 131_072
     ),
     "openai/gpt-oss-20b": ModelSpec(
-        "openai/gpt-oss-20b", "gpt-oss-20b (fast)", 8_000, 30, 1_000, 200_000, 131_072
+        "openai/gpt-oss-20b", "gpt-oss-20b (fast)", 8_000, 10, 100, 200_000, 131_072
     ),
     "qwen/qwen3.8-27b": ModelSpec(
-        "qwen/qwen3.8-27b", "qwen3.8-27b (reasoning)", 8_000, 30, 1_000, 200_000, None
+        "qwen/qwen3.8-27b", "qwen3.8-27b (reasoning)", 8_000, 10, 100, 200_000, None
     ),
     "openai/gpt-oss-safeguard-20b": ModelSpec(
-        "openai/gpt-oss-safeguard-20b", "gpt-oss-safeguard-20b (2K TPM)", 2_000, 3, 1_000, 200_000, 131_072
+        "openai/gpt-oss-safeguard-20b", "gpt-oss-safeguard-20b (2K TPM)", 2_000, 3, 100, 200_000, 131_072
     ),
 }
 
-# Provider name -> models whose limits are known. Missing providers are valid;
-# they just have no bundled limits.
+# Google Gemini's OpenAI-compatible endpoint. Rate limits are not bundled because
+# they vary by tier/project; context/output metadata below is the published
+# catalog. Reasoning cannot be disabled ("none") on Gemini 3/4 models, and
+# reasoning_effort="minimal" is unsupported on gemini-4-hydrogen, gemini-4-neon
+# and gemini-4-carbon (only gemini-helium and gemini-3.1-flash-lite accept it).
+# The harness does not send reasoning_effort by default.
+GEMINI_MODELS: dict[str, ModelSpec] = {
+    "gemini-helium": ModelSpec(
+        "gemini-helium", "gemini-helium", None, None, None, None, 1_048_576, 65_536
+    ),
+    "gemini-3.8-flash": ModelSpec(
+        "gemini-3.8-flash", "gemini-3.8-flash", None, None, None, None, 1_048_576, 65_536
+    ),
+    "gemini-4-hydrogen": ModelSpec(
+        "gemini-4-hydrogen", "gemini-4-hydrogen", None, None, None, None, 1_048_576, 65_536
+    ),
+    "gemini-3.1-flash-lite": ModelSpec(
+        "gemini-3.1-flash-lite", "gemini-3.1-flash-lite", None, None, None, None, None, None
+    ),
+}
+
+# Provider name -> models whose limits or catalog metadata are known. Missing
+# providers are valid; they just have no bundled metadata.
 PROVIDER_MODELS: dict[str, dict[str, ModelSpec]] = {
     "groq": GROQ_MODELS,
+    "gemini": GEMINI_MODELS,
 }
 
 ALIASES_BY_PROVIDER: dict[str, dict[str, str]] = {
@@ -129,6 +158,14 @@ ALIASES_BY_PROVIDER: dict[str, dict[str, str]] = {
         "qwen": "qwen/qwen3.8-27b",
         "qwen3.8-27b": "qwen/qwen3.8-27b",
         "safeguard": "openai/gpt-oss-safeguard-20b",
+    },
+    "gemini": {
+        "helium": "gemini-helium",
+        "3.8-flash": "gemini-3.8-flash",
+        "flash": "gemini-3.8-flash",
+        "hydrogen": "gemini-4-hydrogen",
+        "flash-lite": "gemini-3.1-flash-lite",
+        "3.1-flash-lite": "gemini-3.1-flash-lite",
     },
 }
 
@@ -255,6 +292,8 @@ def request_budget(model_id: str, provider: str | None = None) -> RequestBudget:
         f"MODEL_{tag}_MAX_OUTPUT_TOKENS",
         f"{prefix}_MAX_OUTPUT_TOKENS",
     )
+    if max_output is None and spec is not None:
+        max_output = spec.max_output
     if max_output is None:
         max_output = config.MAX_OUTPUT_TOKENS
     max_output = max(1, max_output)
@@ -400,7 +439,8 @@ def table(provider: str | None = None) -> str:
     rows = [f"[Model] Available ({key} catalog):"]
     for spec in bundled.values():
         marker = "*" if spec.id == current else " "
-        rows.append(f" {marker} {spec.label:<28} {spec.id:<30} {spec.tpm:,} TPM")
+        limits = f"{spec.tpm:,} TPM" if spec.tpm is not None else "rate limits unset"
+        rows.append(f" {marker} {spec.label:<28} {spec.id:<30} {limits}")
     rows.append(
         "Switch with: /model <id|alias>   (e.g. /model 20b, /model qwen)\n"
         "Ask the provider for its full list with: /model list"

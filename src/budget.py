@@ -134,16 +134,18 @@ def _tool_calls(message: dict) -> list[dict]:
         function = call.get("function")
         if not isinstance(function, dict):
             function = _as_dict(function)
-        calls.append(
-            {
-                "id": call.get("id", ""),
-                "type": "function",
-                "function": {
-                    "name": function.get("name", "tool"),
-                    "arguments": function.get("arguments", "{}"),
-                },
-            }
-        )
+        normalised = {
+            "id": call.get("id", ""),
+            "type": "function",
+            "function": {
+                "name": function.get("name", "tool"),
+                "arguments": function.get("arguments", "{}"),
+            },
+        }
+        extra = call.get("extra_content")
+        if extra is not None:
+            normalised["extra_content"] = extra
+        calls.append(normalised)
     return calls
 
 
