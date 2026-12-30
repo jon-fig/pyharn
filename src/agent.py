@@ -55,17 +55,18 @@ HARNESS_TOOL_MAP = {
 # that one environment serves the whole agent, but dispatch() intercepts it: the
 # harness asks the user before anything is installed. Deliberately hidden:
 # list_sessions and the unused input helpers of the server.
+# Legacy MCP filesystem tools are superseded by native tools. In particular
+# list_directory crawls .venv/ and explodes the token budget; read_file and
+# write_file have native ignore-aware/contained equivalents with the same names.
+LEGACY_MCP_DUPLICATES = {"read_file", "write_file", "list_directory"}
 KEEP_TOOLS = {
-    "read_file",
-    "write_file",
-    "list_directory",
     "run_python_code",
     "run_python_file",
     "clear_session",
     "list_installed_packages",
     "list_python_environments",
     "install_package",
-}
+} - LEGACY_MCP_DUPLICATES
 
 # Stage 2: presentation-only short descriptions. The server remains the source of
 # truth for names, types and required arguments; this map only replaces prose that
@@ -75,7 +76,6 @@ KEEP_TOOLS = {
 SHORT_DESCRIPTIONS = {
     "read_file": "Read a text file (never a CSV); paths are workspace-relative.",
     "write_file": "Write a workspace file; overwrite to replace.",
-    "list_directory": "List a workspace directory (empty means the workspace root).",
     "run_python_code": "Run inline Python in the agent venv; relative paths start at the workspace.",
     "run_python_file": "Run a .py file from the workspace with the agent venv interpreter.",
     "clear_session": "Reset the Python session and its variables.",
@@ -165,7 +165,17 @@ def _rate_key(provider: str, model_name: str) -> str:
 
 
 def _rate_state(model_key: str) -> dict:
-    return _RATE.setdefault(model_key, {"remaining": None, "reset_at": 0.0})
+    return _RATE.setdefault(
+        model_key,
+        {
+            "remaining": None,
+            "reset_at": 0.0,
+            "remaining_requests": None,
+            "requests_reset_at": 0.0,
+            "retry_after": 0.0,
+            "cached_tokens": 0,
+        },
+    )
 
 
 def _seconds_from_header(value) -> float:
@@ -181,43 +191,142 @@ def _seconds_from_header(value) -> float:
         return 0.0
 
 
-def _note_rate_limit(model_key: str, headers) -> None:
-    """Remembers how much of this model's per-minute token bucket is left."""
+def _header_value(headers, key: str):
+    try:
+        return headers.get(key)
+    except AttributeError:
+        return None
+
+
+def _header_int(headers, key: str) -> int | None:
+    raw = _header_value(headers, key)
+    if raw is None:
+        return None
+    try:
+        return int(float(raw))
+    except (TypeError, ValueError):
+        return None
+
+
+def _note_rate_limit(
+    model_key: str,
+    headers,
+    token_usage=None,
+    cached_tokens: int | None = None,
+) -> None:
+    """Records live provider limits and cache hits for lightweight pacing.
+
+    Cached tokens are recorded but not subtracted from the provider's reported
+    remaining-token header: Groq does not count cache hits toward rate limits,
+    so the header is already the preferred number when present. When a provider
+    omits that header, cached tokens still keep the local billable estimate
+    lower instead of inventing a full-output reservation.
+    """
+    state = _rate_state(model_key)
+    cached = cached_tokens
+    if cached is None and token_usage is not None:
+        cached = (
+            token_usage
+            if isinstance(token_usage, int)
+            else getattr(token_usage, "cached", None)
+        )
+    if cached is None and headers is not None:
+        for key in ("cached_tokens", "prompt_cache_hit_tokens", "cache_read_input_tokens"):
+            cached = _header_int(headers, key)
+            if cached is not None:
+                break
+    if cached is not None:
+        try:
+            state["cached_tokens"] = max(int(cached), 0)
+        except (TypeError, ValueError):
+            pass
     if headers is None:
         return
-    try:
-        raw_remaining = headers.get("x-ratelimit-remaining-tokens")
-    except AttributeError:
-        return
-    if raw_remaining is None:
-        return
-    state = _rate_state(model_key)
-    try:
-        state["remaining"] = int(float(raw_remaining))
-    except (TypeError, ValueError):
-        return
-    reset = _seconds_from_header(headers.get("x-ratelimit-reset-tokens"))
+    remaining = _header_int(headers, "x-ratelimit-remaining-tokens")
+    if remaining is not None:
+        state["remaining"] = remaining
+    reset = _seconds_from_header(_header_value(headers, "x-ratelimit-reset-tokens"))
     if reset:
         state["reset_at"] = time.monotonic() + reset
+    remaining_requests = _header_int(headers, "x-ratelimit-remaining-requests")
+    if remaining_requests is not None:
+        state["remaining_requests"] = remaining_requests
+    requests_reset = _seconds_from_header(
+        _header_value(headers, "x-ratelimit-reset-requests")
+    )
+    if requests_reset:
+        state["requests_reset_at"] = time.monotonic() + requests_reset
+    retry_after = _seconds_from_header(_header_value(headers, "retry-after"))
+    if retry_after:
+        state["retry_after"] = retry_after
+        if not reset:
+            state["reset_at"] = time.monotonic() + retry_after
 
 
-def _pace_before_request(model_key: str, approx_input: int, max_output: int) -> None:
-    """Waits out the window instead of provoking a 429 the retry loop must absorb."""
+def _clear_window(model_key: str) -> None:
     state = _rate_state(model_key)
-    remaining = state["remaining"]
-    if remaining is None:
-        return
-    needed = approx_input + max_output
-    if remaining >= needed:
-        return
+    state["remaining"] = None
+    state["remaining_requests"] = None
+    state["reset_at"] = 0.0
+    state["requests_reset_at"] = 0.0
+    state["retry_after"] = 0.0
 
-    wait = min(max(state["reset_at"] - time.monotonic(), 1.0), 60.0)
+
+def _pace_before_request(model_key: str, approx_input: int, max_output: int) -> int:
+    """Returns the output reservation to send, waiting only when truly needed.
+
+    The old calculation reserved the full max_output on top of the input and
+    slept whenever the provider's remaining-token header could not cover both,
+    which caused 14-20s pauses on an 8K TPM Groq window. For a tight window that
+    can still fit the input, clamp the outgoing max_tokens reservation to the
+    room left instead of sleeping. Wait only when the input itself cannot fit.
+    """
+    state = _rate_state(model_key)
+    retry_after = state.get("retry_after") or 0.0
+
+    remaining_requests = state.get("remaining_requests")
+    if remaining_requests is not None and remaining_requests <= 0:
+        wait = min(
+            max(
+                state.get("requests_reset_at", 0.0) - time.monotonic(),
+                retry_after,
+                1.0,
+            ),
+            60.0,
+        )
+        print(f"[Agent] Request window is exhausted; pausing {wait:.0f}s.")
+        time.sleep(wait)
+        state["remaining_requests"] = None
+
+    remaining = state.get("remaining")
+    if remaining is None:
+        return max_output
+
+    cached = max(0, int(state.get("cached_tokens") or 0))
+    billable_input = max(approx_input - min(approx_input, cached), 0)
+    if remaining >= billable_input + max_output:
+        return max_output
+    if remaining > billable_input:
+        clamped = max(1, remaining - billable_input)
+        if clamped < max_output:
+            print(
+                f"[Agent] Token window has {remaining} left; clamping max_tokens "
+                f"{max_output} -> {clamped} for ~{billable_input} input."
+            )
+        return clamped
+
+    wait = min(
+        max(state.get("reset_at", 0.0) - time.monotonic(), retry_after, 1.0),
+        60.0,
+    )
+    needed = billable_input + max_output
     print(
         f"[Agent] Token window has {remaining} left, next request needs ~{needed}; "
         f"pausing {wait:.0f}s."
     )
     time.sleep(wait)
-    state["remaining"] = None
+    _clear_window(model_key)
+    return max_output
 
 
 def _present_schema(schema: dict) -> dict:
@@ -264,6 +373,7 @@ def get_tooling():
         _present_schema(schema)
         for schema in server_schemas
         if schema["function"]["name"] in KEEP_TOOLS - native_tools.HANDLERS.keys()
+        and schema["function"]["name"] not in LEGACY_MCP_DUPLICATES
     ] + HARNESS_TOOL_SCHEMAS + native_tools.SCHEMAS
     parameters_by_name = {
         schema["function"]["name"]: schema["function"].get("parameters") or {}
@@ -276,7 +386,11 @@ def get_tooling():
         if name not in parameters_by_name and name not in HARNESS_TOOL_MAP:
             return f"Error: tool '{name}' is not enabled in this harness."
 
-        arguments = arguments if isinstance(arguments, dict) else {}
+        arguments = dict(arguments) if isinstance(arguments, dict) else {}
+        # Backward-compatible alias for direct callers: the advertised schema
+        # only names `path`, but legacy `file_path` calls are accepted here.
+        if name in ("read_file", "write_file") and "path" not in arguments and "file_path" in arguments:
+            arguments["path"] = arguments.pop("file_path")
         problem = _validate_arguments(name, parameters_by_name.get(name), arguments)
         if problem:
             return problem
@@ -324,15 +438,27 @@ _JSON_TYPES = {
 # Tools whose path argument must already exist. write_file is absent on purpose:
 # it creates the file, so a missing path is the normal case.
 _PATH_ARGUMENTS = {
-    "read_file": "file_path",
+    "read_file": "path",
     "run_python_file": "file_path",
     "list_directory": "directory_path",
 }
 
 _WORKSPACE_PATH_ARGUMENTS = {
     **_PATH_ARGUMENTS,
-    "write_file": "file_path",
+    "write_file": "path",
 }
+
+_PATH_ALIASES = {
+    "read_file": ("path", "file_path"),
+    "write_file": ("path", "file_path"),
+}
+
+
+def _path_argument(name: str, arguments: dict):
+    for key in _PATH_ALIASES.get(name, (_WORKSPACE_PATH_ARGUMENTS.get(name),)):
+        if key and arguments.get(key) is not None:
+            return arguments.get(key)
+    return None
 
 
 def _workspace_path_error(name: str, arguments: dict) -> str | None:
@@ -343,7 +469,7 @@ def _workspace_path_error(name: str, arguments: dict) -> str | None:
     confined by this check and still has the host user's filesystem permissions.
     """
     key = _WORKSPACE_PATH_ARGUMENTS.get(name)
-    raw = arguments.get(key) if key else None
+    raw = _path_argument(name, arguments) if key else None
     if name == "run_python_code":
         raw = arguments.get("save_as")
         if isinstance(raw, str) and raw:
@@ -400,7 +526,7 @@ def _missing_path_error(name: str, arguments: dict) -> str | None:
     key = _PATH_ARGUMENTS.get(name)
     if key is None:
         return None
-    raw = arguments.get(key)
+    raw = _path_argument(name, arguments)
     if not isinstance(raw, str) or not raw.strip():
         return None
     path = Path(raw)
@@ -710,6 +836,103 @@ def _create_completion(client, **kwargs):
     return raw.parse(), getattr(raw, "headers", None)
 
 
+class ToolFallbackError(RuntimeError):
+    """The provider refused a plain-text no-tools fallback request."""
+
+
+FALLBACK_ACTION_CHARS = 200
+FALLBACK_RESULT_CHARS = 600
+NO_TOOLS_GUARD = (
+    "\n\n--- No tools available ---\n"
+    "Tools are not available for this response. Use the tool results already "
+    "gathered and respond directly in plain text. Do not call or describe a "
+    "tool call."
+)
+
+
+def _clip_text(value, limit: int) -> str:
+    text = str(value or "")
+    if len(text) <= limit:
+        return text
+    return text[:limit] + "…[truncated]"
+
+
+def _flatten_messages(messages: list) -> list[dict]:
+    """Turns assistant tool_calls/tool messages into plain text chat messages.
+
+    Returns a fresh list; the underlying session history is never mutated.
+    """
+    flattened: list[dict] = []
+    for raw in messages:
+        message = raw if isinstance(raw, dict) else _message_dict(raw)
+        role = message.get("role")
+        calls = message.get("tool_calls")
+        if calls:
+            parts = []
+            content = str(message.get("content") or "").strip()
+            if content:
+                parts.append(content)
+            for call in calls:
+                if isinstance(call, dict):
+                    function = call.get("function") or {}
+                    if not isinstance(function, dict):
+                        function = _message_dict(function)
+                    name = function.get("name", "tool")
+                    arguments = function.get("arguments", "{}")
+                else:
+                    function = getattr(call, "function", None)
+                    name = getattr(function, "name", "tool")
+                    arguments = getattr(function, "arguments", "{}")
+                parts.append(
+                    f"[Tool call: {name}({_clip_text(arguments, FALLBACK_ACTION_CHARS)})]"
+                )
+            flattened.append(
+                {"role": "assistant", "content": "\n".join(parts) or "[Tool call requested]"}
+            )
+            continue
+        if role == "tool":
+            call_id = message.get("tool_call_id", "")
+            label = f"[Tool result {call_id}]: " if call_id else "[Tool result]: "
+            flattened.append(
+                {
+                    "role": "user",
+                    "content": label
+                    + _clip_text(message.get("content"), FALLBACK_RESULT_CHARS),
+                }
+            )
+            continue
+        clean_role = role if role in ("system", "user", "assistant") else "user"
+        flattened.append(
+            {"role": clean_role, "content": message.get("content", "")}
+        )
+    return flattened
+
+
+def _flatten_payload(payload: list) -> list[dict]:
+    """Returns a no-tools payload copy with no tool_calls or tool roles."""
+    flattened: list[dict] = []
+    for message in payload:
+        if message.get("role") == "system":
+            content = str(message.get("content") or "")
+            if NO_TOOLS_GUARD.strip() not in content:
+                content += NO_TOOLS_GUARD
+            flattened.append({"role": "system", "content": content})
+        else:
+            flattened.extend(_flatten_messages([message]))
+    return flattened
+
+
+def _is_tool_use_failure(error_text: str) -> bool:
+    markers = (
+        "tool_use_failed",
+        "tool choice is none",
+        "model called a tool",
+        "tool_calls",
+        "tool calls are not allowed",
+    )
+    return any(marker in error_text for marker in markers)
+
+
 def _prepare_payload(
     system_prompt,
     messages,
@@ -724,7 +947,9 @@ def _prepare_payload(
 
     Dropping the tool block is the cheapest way to keep a conversation that has
     grown close to the limit: fewer tokens, and a model that has to answer in
-    prose instead of calling another tool.
+    prose instead of calling another tool. The outbound no-tools copy flattens
+    raw tool_calls/tool messages into plain text and adds a direct-answer
+    guard, without mutating the session history.
     """
     if allow_tools:
         payload, approx, fits = build_payload(
@@ -749,6 +974,7 @@ def _prepare_payload(
         model_id=model_id,
         provider=provider,
     )
+    payload = _flatten_payload(payload)
     if allow_tools and fits:
         print("[Agent] Input does not fit with the tool block; sending without tools to force an answer.")
     return payload, approx, fits, False
@@ -840,6 +1066,7 @@ def _request_completion(
     attempt = 0
     delay = 2.0
     shrunk = False
+    fallback_retried = False
     # OpenAI's newer reasoning models reject max_tokens and want
     # max_completion_tokens instead. Most compatible providers accept the old
     # name, so it is the default and the fallback is driven by the error text.
@@ -847,16 +1074,21 @@ def _request_completion(
 
     while attempt <= LLM_MAX_RETRIES:
         attempt += 1
-        _pace_before_request(model_key, approx, budget.max_output_tokens)
+        request_max_output = _pace_before_request(
+            model_key, approx, budget.max_output_tokens
+        )
 
         kwargs = {
             "model": model_name,
             "messages": payload,
-            output_field: budget.max_output_tokens,
+            output_field: request_max_output,
         }
         if use_tools:
             kwargs["tools"] = tool_schemas
             kwargs["tool_choice"] = "auto"
+        # When tools are omitted, tool_choice is omitted too: some strict
+        # OpenAI-compatible backends reject tool_choice="none" beside an old
+        # tool transcript or with a model that still emits tool syntax.
 
         try:
             context_view.capture(kwargs)
@@ -865,6 +1097,21 @@ def _request_completion(
             status = getattr(exc, "status_code", None)
             headers = getattr(getattr(exc, "response", None), "headers", None) or {}
             error_text = providers.redact_error(exc).lower()
+
+            if status == 400 and _is_tool_use_failure(error_text):
+                if use_tools and not fallback_retried:
+                    fallback_retried = True
+                    use_tools = False
+                    payload = _flatten_payload(payload)
+                    print(
+                        "[Agent] Provider rejected the tool transcript; retrying "
+                        "as a plain-text request without tools."
+                    )
+                    continue
+                raise ToolFallbackError(
+                    "provider rejected the plain-text fallback (400): "
+                    f"{providers.redact_error(exc)}"
+                ) from exc
 
             if (
                 status == 400
@@ -910,9 +1157,11 @@ def _request_completion(
             if status == 429:
                 if attempt > LLM_MAX_RETRIES:
                     break
+                _note_rate_limit(model_key, headers)
                 wait = _retry_after_seconds(headers, delay)
                 print(f"[Agent] Rate limited; waiting {wait:.0f}s (attempt {attempt}).")
                 time.sleep(wait)
+                _clear_window(model_key)
                 delay = min(delay * 2, 60.0)
                 continue
 
@@ -929,7 +1178,7 @@ def _request_completion(
         else:
             token_usage = TokenUsage.from_response(response)
             context_view.reported = token_usage
-            _note_rate_limit(model_key, headers)
+            _note_rate_limit(model_key, headers, token_usage)
             _log_usage(approx, token_usage, headers, model_key)
             # Learn this model's real chars/token ratio from the provider's own
             # count, so a fallback estimate stops undercounting later requests.
@@ -1022,6 +1271,18 @@ def run_agent(user_prompt: str, messages: list, provider: str | None = None) -> 
             message = (
                 f"I stopped before sending the request: {exc}. "
                 "Everything done so far is saved in the workspace; ask for a smaller step."
+            )
+            print(f"[Agent Warning] {message}")
+            messages.append({"role": "assistant", "content": message})
+            raise AgentError(message) from exc
+        except ToolFallbackError as exc:
+            # Flatten the stored transcript once so a strict backend does not
+            # lock every later user turn into the same failing no-tools branch.
+            messages[:] = _flatten_messages(messages)
+            message = (
+                f"I stopped because the provider rejected the plain-text fallback: {exc}. "
+                "I flattened the old tool transcript so the next message can continue; "
+                "ask me to continue or use /clear."
             )
             print(f"[Agent Warning] {message}")
             messages.append({"role": "assistant", "content": message})

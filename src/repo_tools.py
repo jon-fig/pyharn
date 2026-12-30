@@ -227,8 +227,10 @@ def grep(pattern, path=".", file_glob=None, case_sensitive=True, max_results=100
     return rows.result()
 
 
-def read_file(file_path, start_line=1, end_line=None):
-    lines = _text(contained(file_path)).splitlines()
+def read_file(path=None, start_line=1, end_line=None, *, file_path=None):
+    if path is None and file_path is not None:
+        path = file_path
+    lines = _text(contained(path)).splitlines()
     if start_line < 1 or (end_line is not None and end_line < start_line):
         raise ValueError("expected 1-based inclusive start_line <= end_line")
     output = []
@@ -244,10 +246,48 @@ def read_file(file_path, start_line=1, end_line=None):
         output.append(row)
         budget -= len(row) + 1
     next_line = start_line + len(output)
-    header = f"{file_path}: {len(lines)} total lines; truncated={clipped}"
+    header = f"{path}: {len(lines)} total lines; truncated={clipped}"
     if next_line <= len(lines):
         header += f"; next start_line={next_line}"
     return "\n".join([header, *output])
+
+
+def write_file(path=None, content=None, overwrite=False, *, file_path=None):
+    """Writes UTF-8 text inside the workspace, atomically where possible."""
+    if path is None and file_path is not None:
+        path = file_path
+    if not isinstance(path, str) or not path.strip():
+        raise ValueError("expected a non-empty workspace-relative path")
+    if not isinstance(content, str):
+        raise ValueError("content must be a string")
+    if not isinstance(overwrite, bool):
+        raise ValueError("overwrite must be boolean")
+    target = contained(path)
+    root = _root()
+    if (root / path).is_symlink():
+        raise ValueError("cannot write through a symlink")
+    data = content.encode("utf-8")
+    if len(data) > MAX_FILE:
+        raise ValueError("content exceeds file size limit")
+    if target.exists():
+        if target.is_dir():
+            raise ValueError(f"path is a directory: {path}")
+        if not overwrite:
+            raise ValueError(f"file exists (set overwrite=true to replace): {path}")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=target.parent, delete=False) as tmp:
+        tmp_path = Path(tmp.name)
+        try:
+            tmp.write(data)
+            tmp.close()
+            if target.exists():
+                tmp_path.chmod(stat.S_IMODE(target.stat().st_mode))
+                os.replace(tmp_path, target)
+            else:
+                os.link(tmp_path, target)  # exclusive publication: never overwrite
+        finally:
+            tmp_path.unlink(missing_ok=True)
+    return f"Successfully wrote to {path}. Size: {len(data) / 1024:.2f} KB"
 
 
 def apply_patch(patch):
