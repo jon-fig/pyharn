@@ -1,9 +1,7 @@
 """
 CLI entrypoint for the custom agentic harness.
 
-Keeps the conversation across prompts, persists it to .agent/session.json so long
-work survives a restart, and provides /clear and /compact because the history is
-the main input-token cost on a metered provider.
+Starts fresh unless a workspace chat is explicitly resumed.
 
 Provider selection is deliberately not a fixed list: /provider switches between
 any endpoints configured in .env, and /model list asks the active provider for its
@@ -21,6 +19,7 @@ from src import (
     prompt_input,
     providers,
     repo_context,
+    session,
     usage,
 )
 from src.workspace import WorkspaceSwitcher
@@ -35,7 +34,7 @@ from src.session import (
 )
 
 HELP = """Commands:
-  /cd PATH          switch workspace and resume its session
+  /cd PATH          switch workspace and start fresh
   /mem              show notes; /mem add TEXT or /mem clear
   /context          token breakdown; /context save [PATH] exports last request
   /model            show the active model, provider and bundled options
@@ -43,7 +42,9 @@ HELP = """Commands:
   /model <id|#>     switch model (id, alias, or a number from /model list)
   /provider         show the active provider and the other configured ones
   /provider <name>  switch provider for this session
-  /clear            forget the conversation (and delete the saved session unless --no-session)
+  /new              save this chat and start fresh
+  /clear            discard this chat and its saved copy
+  /history          list saved chats; /history [open|resume|delete] ID-or-number
   /compact          collapse older tool exchanges now, keeping the latest ones verbatim
   /help             show this help
   exit              quit (history is saved unless --no-session was given)"""
@@ -190,7 +191,10 @@ def main():
             "perplexity, ollama, or any custom name)"
         ),
     )
-    parser.add_argument(
+    sessions = parser.add_mutually_exclusive_group()
+    sessions.add_argument("-c", "--continue", action="store_true", dest="resume_latest")
+    sessions.add_argument("-s", "--session", metavar="ID", help="resume by ID or unique prefix")
+    sessions.add_argument(
         "--no-session",
         action="store_true",
         help="start from an empty history and do not load or save the session file",
@@ -254,7 +258,11 @@ def main():
         except ValueError as exc:
             raise SystemExit(f"--model: {exc}")
 
-    messages = [] if args.no_session else load_session()
+    try:
+        session.migrate()
+        messages = load_session(args.session) if args.resume_latest or args.session is not None else []
+    except (OSError, ValueError) as exc:
+        raise SystemExit(f"[Session] {exc}") from exc
     switcher = WorkspaceSwitcher()
     repo_context.load_rules()
     context_view.reset()
@@ -282,7 +290,9 @@ def main():
             continue
 
         command = user_input.lower()
-        verb, _, argument = user_input.partition(" ")
+        parts = user_input.split(maxsplit=1)
+        verb = parts[0]
+        argument = parts[1] if len(parts) == 2 else ""
         if verb.lower() == "/cd":
             print(switcher.switch(argument.strip(), messages))
             continue
@@ -310,12 +320,22 @@ def main():
             print(HELP)
             continue
 
-        if command == "/clear":
-            context_view.reset()
-            before = _describe(messages, provider)
-            messages.clear()
-            clear_session_file()
-            print(f"[Session] Cleared ({before} -> empty).")
+        if verb.lower() in ("/history", "/clear", "/new"):
+            try:
+                if verb.lower() == "/history":
+                    print(session.history_command(argument.split(), messages))
+                elif command in ("/clear", "/new"):
+                    if command == "/new":
+                        save_session(messages)
+                        session.fresh()
+                    else:
+                        clear_session_file()
+                    messages.clear()
+                    print("[Session] Starting fresh.")
+                else:
+                    print(f"Usage: {verb}")
+            except (ValueError, OSError) as exc:
+                print(f"[Session] {exc}")
             continue
 
         if command == "/compact":
@@ -347,13 +367,22 @@ def main():
 
         print("\nAgent is thinking...")
 
+        previous = messages.copy()
         try:
             response = run_agent(user_input, messages, provider=provider)
+        except KeyboardInterrupt:
+            messages[:] = previous
+            context_view.reset()
+            print("\n[Interrupted]")
+            continue
         except AgentError as exc:
+            if messages and (messages[-1].get("role") != "assistant" or messages[-1].get("tool_calls")):
+                messages[:] = previous
             # The turn did not finish; do not print an error as if it were the answer.
             print(f"\n[Agent Error] {exc}")
             continue
         except Exception as exc:
+            messages[:] = previous
             print(f"\n[Harness Error] {exc}")
             continue
         finally:

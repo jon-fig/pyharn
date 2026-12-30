@@ -106,8 +106,8 @@ class ContextTest(unittest.TestCase):
         self.assertFalse(models._override)
         self.assertEqual(repo_context.rules, "rules B")
         self.assertEqual(messages, [])
-        self.assertIn("resuming", switcher.switch("../a", messages))
-        self.assertEqual(messages[0]["content"], "A")
+        self.assertIn("1 saved chats", switcher.switch("../a", messages))
+        self.assertEqual(messages, [])
         self.assertEqual(repo_context.rules, "")
 
     def test_cd_override_isolated_and_save_failure_preserves_session(self):

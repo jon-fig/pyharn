@@ -39,8 +39,12 @@ class WorkspaceSwitcher:
         tokenization.clear_cache()
         context_view.reset()
         repo_context.load_rules()
-        messages[:] = session.load_session()
-        result = f"Workspace: {target} — " + ("resuming session" if messages else "starting fresh")
+        messages.clear()
+        session.fresh()
+        try:
+            result = f"Workspace: {target} — starting fresh; {len(session.records())} saved chats in /history"
+        except OSError as exc:
+            result = f"Workspace: {target} — starting fresh; history unavailable: {exc}"
         if config._CUSTOM_MCP_SERVER_ARGS:
             result += "\nWarning: custom MCP_SERVER_ARGS may point elsewhere."
         try:
