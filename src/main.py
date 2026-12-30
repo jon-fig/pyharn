@@ -12,19 +12,17 @@ real catalogue over GET /models.
 
 import argparse
 
-# CPython enables line editing for input() only when the readline module is
-# imported, and it does that automatically only for the interactive REPL. A
-# module run ("python -m src.main") starts without it, so arrow keys, Home/End,
-# Ctrl+A/E and backspace across wrapped lines are echoed as raw escape
-# sequences and never reach the prompt. POSIX: import it explicitly. Windows:
-# the console host already provides its own editing, and the missing module is
-# ignored so native behavior is preserved.
-try:
-    import readline  # noqa: F401
-except ImportError:  # pragma: no cover - Windows console editing stays native
-    pass
-
-from src import agent, config, context_view, memory, models, providers, repo_context, usage
+from src import (
+    agent,
+    config,
+    context_view,
+    memory,
+    models,
+    prompt_input,
+    providers,
+    repo_context,
+    usage,
+)
 from src.workspace import WorkspaceSwitcher
 from src.agent import AgentError, run_agent
 from src.budget import compact_history, estimate_tokens
@@ -275,7 +273,7 @@ def main():
 
     while True:
         try:
-            user_input = input("\nYou: ").strip()
+            user_input = prompt_input.read_input("\nYou: ").strip()
         except (KeyboardInterrupt, EOFError):
             print("\nExiting agent harness. Goodbye!")
             break

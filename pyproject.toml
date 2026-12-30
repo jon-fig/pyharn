@@ -11,6 +11,7 @@ dependencies = [
     "mcp-python-interpreter==1.2.3",
     # The upstream interpreter's package listing tool invokes `python -m pip list`.
     "pip==26.3",
+    "prompt-toolkit>=3.0.53,<4",
 ]
 
 [project.optional-dependencies]
