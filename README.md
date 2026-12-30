@@ -34,12 +34,12 @@ migrated or deleted.
   and on-demand per-workspace memory. Python code/files and new-file writes use
   MCP; package installs require your approval. Argument validation and
   self-correcting errors apply throughout.
-- **Token discipline** — a model-aware token estimate, `/context` block breakdown
-  with redacted request export, history compaction, tool-output truncation,
-  pre-flight refusals, provider rate-limit pacing, 413/429/5xx handling, and
-  daily usage accounting where limits are published.
+- **Token discipline** — a model-aware token estimate, cached `models.dev`
+  model metadata, `/context` block breakdown with redacted request export,
+  history compaction, tool-output truncation, pre-flight refusals, and reactive
+  413/429/5xx handling. Today's usage is recorded locally for visibility.
 - **Live workspace switching** — `/cd` validates before switching, persists the
-  outgoing session, reloads the incoming state/`AGENTS.md`, and restarts MCP.
+  outgoing session, starts fresh, reloads the incoming state/`AGENTS.md`, and restarts MCP.
 - **Session persistence** — conversation history, model choices, usage counters
    and learned tokenizer ratios survive a restart under `<state>/`.
 
@@ -49,9 +49,9 @@ migrated or deleted.
 turn. The agent builds a system prompt (static text + capped root `AGENTS.md`), measures
 the complete request with a model-aware tokenizer (`src/budget.py`,
 `src/tokenization.py`), compacts older tool exchanges when it exceeds the
-configured threshold, checks the daily usage guard (`src/usage.py`), and sends
-the request through an OpenAI-compatible client (`src/llm_client.py`, endpoint
-resolved by `src/providers.py`, limits by `src/models.py`). Tool calls are
+configured threshold, and sends the request through an OpenAI-compatible client
+(`src/llm_client.py`, endpoint resolved by `src/providers.py`, model metadata by
+`src/model_catalog.py` and `src/models.py`). Tool calls are
 executed over a stdio MCP bridge (`src/mcp_client.py`) or handled in-process
 (repository and memory tools, `python_environment_info`), and results are appended to the
 history until the model answers in prose. Details:
@@ -101,41 +101,50 @@ Then start with the environment's interpreter:
 | `/cd PATH` | Save the current session and switch workspace (relative to the active workspace) |
 | `/mem [show\|add TEXT\|clear]` | Inspect or change the current workspace's external notes |
 | `/context [save [PATH]]` | Inspect estimated token blocks and reported usage, or export the last outgoing body |
-| `/model` | Show the active provider, model, usage and bundled options |
+| `/models` | Show catalog limits, capabilities, cost and cache status |
+| `/models refresh` | Refresh the cached `models.dev` catalog |
+| `/model` | Show the active provider, model and today's usage |
 | `/model list` | Query the provider's catalogue over `GET /models` |
-| `/model <id\|alias\|#>` | Switch model (`/model 20b`, or a number from the last list) |
+| `/model <id\|#>` | Switch model (id, or a number from the last list) |
 | `/provider` | Show the active endpoint and every provider configured here |
 | `/provider <name>` | Switch provider for this session (the conversation is kept) |
-| `/compact` | Collapse older tool exchanges now |
-| `/clear` | Forget the conversation and delete the saved session |
+| `/compact [target_tokens]` | Shorten older tool exchanges toward the default or specified token target |
+| `/new` | Save this chat and start a fresh one |
+| `/clear` | Discard the current chat and its saved copy; other chats stay available |
+| `/history [list [N]]` | List saved chats in this workspace, newest first |
+| `/history [open\|resume\|delete] ID-or-number` | Resume or delete a listed chat |
 | `/help` | List commands |
 | `exit` / `quit` | Quit (history is saved automatically) |
 
 CLI flags: `--provider <name>`, `--model <id>`, `--list-models`,
 `--list-providers`, `--debug-tokens`, `--no-session`.
 
-`--no-session` disables both loading and saving: the run starts empty, `/clear`
-does not delete the saved file, and exiting does not overwrite it. Use it for
-diagnostics or a scratch conversation; the existing `<state>/session.json` is
-left byte-for-byte untouched.
+Launches and workspace switches start fresh. Use `-c` / `--continue` to resume
+the latest chat, or `-s ID` / `--session ID` for a specific ID or unique prefix.
+Non-empty chats are saved atomically in `<state>/sessions/<id>.json`. On first
+use an old `session.json` is imported into an empty archive and kept as backup.
+`--no-session` disables archive access, including migration and deletion.
+Ctrl-C during a turn discards its incomplete transcript; it cannot undo tool
+operations already performed. Resuming also removes incomplete crash tails.
 
 ## Providers
 
 A provider is three values: **base URL**, **API key**, **model id**, resolved
 from `NAME_BASE_URL`/`NAME_API_KEY`/`NAME_MODEL`, then the generic
 `AI_*` block, then the built-in preset. Any custom name works as a
-self-hosted endpoint. Only Groq has bundled free-tier limits; every other
-provider falls back to the global defaults and reacts to the provider's own 429s
-and rate-limit headers. Examples, the preset table and per-model budget
+self-hosted endpoint. Model context/output metadata comes from the cached
+`models.dev` catalog; explicit environment overrides win over catalog values.
+Unknown models stay unknown and rate limits are handled reactively through
+provider HTTP 429 responses. Examples, the preset table and per-model budget
 overrides: [docs/providers-and-models.md](docs/providers-and-models.md).
 
 ## Features at a glance
 
 - **Token management** — estimates carry provenance (exact tokenizer vs
-  approximate, with self-calibration from reported usage), tool output is
-  character-truncated where it enters history, older tool exchanges are
-  collapsed, auto-compaction fires against the complete request, and 413/429/5xx
-  are handled with provider-specific hints. See
+  approximate, with self-calibration from reported usage), model limits come
+  from the cached `models.dev` catalog, tool output is character-truncated where
+  it enters history, older tool exchanges are collapsed, auto-compaction fires
+  against the complete request, and 413/429/5xx are handled reactively. See
   [docs/token-budget-and-compaction.md](docs/token-budget-and-compaction.md).
 - **Workspace context** — root `AGENTS.md` is loaded once per activation and
   appended after the byte-stable static prompt (capped at 200 lines / 8 KB);
@@ -164,13 +173,14 @@ overrides: [docs/providers-and-models.md](docs/providers-and-models.md).
 ├── workspace/              # lazy development-checkout workspace (no harness state)
 └── src/
     ├── main.py             # CLI, slash commands, provider/model switching
-    ├── agent.py            # tool loop, pacing, retries, text tool-call fallbacks
+    ├── agent.py            # tool loop, retries, text tool-call fallbacks
     ├── llm_client.py       # OpenAI-compatible client factory + model discovery
     ├── providers.py        # provider presets and env resolution
-    ├── models.py           # per-provider model state, bundled limits, budgets
+    ├── model_catalog.py    # cached models.dev metadata (24h TTL, offline fallback)
+    ├── models.py           # per-provider model state and context budgets
     ├── budget.py           # request measurement, compaction, payload building
     ├── tokenization.py     # model-aware tokenizer resolution and calibration
-    ├── usage.py            # daily request/token accounting and projected guard
+    ├── usage.py            # daily request/token accounting
     ├── usage_report.py     # normalised provider-reported token usage
     ├── mcp_client.py       # stdio MCP bridge with output truncation
     ├── environment.py      # environment diagnostic + approved uv package install
@@ -194,16 +204,17 @@ overrides: [docs/providers-and-models.md](docs/providers-and-models.md).
   (`MCP_SANDBOX_COMMAND` / `MCP_SANDBOX_ARGS`, e.g. bwrap/firejail/nsjail) when
   that matters — see [docs/tools-and-mcp.md](docs/tools-and-mcp.md).
 - Model discovery lists what a provider advertises, not what the key can call.
-- Providers without bundled limits or budget overrides have no local daily
-  guard; the provider's own 429s and headers are still respected.
+- Models missing from the `models.dev` catalog (including local models and brand
+  new ids) have unknown limits, so proactive auto-compaction is skipped and
+  context errors use reactive compact-once/retry-once recovery.
 - Auto-compaction only collapses tool exchanges; long user prompts and assistant
   prose stay verbatim until `/clear` (deliberate: they carry the requirements).
-- Daily usage counters are local to this machine; they are a guard rail, not
-  billing. A second machine using the same key is invisible to them.
+- Daily usage counters are local to this machine; they are not billing. A second
+  machine using the same key is invisible to them.
 - Non-OpenAI model families start from an approximate chars/4 estimate unless a
   compatible tokenizer is configured via `TOKENIZER_*`.
 - A model that hangs without sending response bytes is indistinguishable from a
-  slow one; the harness waits up to `LLM_TIMEOUT` (default 120 s).
+  slow one; the harness waits up to `LLM_TIMEOUT` (default 60 s).
 - The agent cannot install packages without explicit terminal approval, and a
   session without a terminal denies by default.
 

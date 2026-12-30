@@ -20,10 +20,11 @@ and tool calls against one OpenAI-compatible endpoint.
 | `src/agent.py` | The agentic loop: system prompt, request lifecycle, retries, tool-call parsing and dispatch |
 | `src/llm_client.py` | OpenAI-compatible client factory (`max_retries=0`) and `GET /models` discovery |
 | `src/providers.py` | Provider registry: turns a provider name into base URL + API key + model |
-| `src/models.py` | Per-provider model state, bundled limits, and the per-request budget |
+| `src/model_catalog.py` | Cached `models.dev` metadata with 24h TTL and offline fallback |
+| `src/models.py` | Per-provider model state and per-request context budget |
 | `src/budget.py` | Request measurement, history compaction, automatic compaction |
 | `src/tokenization.py` | Model-aware token estimation and tokenizer calibration |
-| `src/usage.py` | Daily per-provider/model usage counters and the projected request guard |
+| `src/usage.py` | Daily per-provider/model usage accounting |
 | `src/usage_report.py` | Normalises provider-reported token usage into one `TokenUsage` value |
 | `src/mcp_client.py` | Stdio MCP bridge: spawns the server, exposes tools, truncates output |
 | `src/environment.py` | `python_environment_info` diagnostic and approval-gated `install_package` |
@@ -34,7 +35,7 @@ and tool calls against one OpenAI-compatible endpoint.
 | `src/repo_context.py` | Loads capped root `AGENTS.md` for the active workspace |
 | `src/context_view.py` | `/context` block estimates, reported usage and redacted request dump |
 | `src/workspace.py` | Validates and performs live `/cd` workspace transitions |
-| `src/session.py` | Load/save/clear of `<state>/session.json` |
+| `src/session.py` | Load/save/clear of `<state>/sessions/<id>.json` |
 | `src/paths.py` | Pure workspace/state path resolution |
 | `src/config.py` | Runtime paths, `.env` loading, every tunable (read once at startup) |
 
@@ -42,8 +43,7 @@ and tool calls against one OpenAI-compatible endpoint.
 
 1. **Startup** — `main.py` parses CLI flags, disables session persistence for
    `--no-session`, refuses a global interpreter, resolves the provider
-   (`--provider` or `LLM_PROVIDER`), optionally switches the model, loads
-   `<state>/session.json` and prints the workspace/connection/budget summary.
+   (`--provider` or `LLM_PROVIDER`), optionally switches the model, starts fresh or resumes an explicitly selected chat and prints the workspace/connection/budget summary.
 2. **User turn** — the REPL calls `run_agent(prompt, messages, provider)`.
 3. **Prompt assembly** — the new user message is appended to the history and the
    system prompt is built: a short static block plus root `AGENTS.md`,
@@ -53,20 +53,12 @@ and tool calls against one OpenAI-compatible endpoint.
 4. **Request preparation** (`src/budget.py`, `src/models.py`) — the complete
    request (system prompt + tool schemas + history) is measured with a
    model-aware tokenizer. Automatic compaction runs first if the measured request
-   is over the configured threshold; otherwise history is collapsed just enough
-   (`build_payload`) to fit the model's input budget. A request that still does
-   not fit is refused before it is sent (`BudgetExceeded`).
-5. **Daily guard** (`src/usage.py`) — before the request is sent, the projected
-   size (estimated input + reserved output) is checked against today's RPD/TPD
-   counters where bundled limits exist. A projected violation is refused with the
-   reset time instead of waiting out a 429.
-6. **Provider call** (`src/agent.py`) — pacing waits when the provider's
-   `x-ratelimit-remaining-tokens` header says the window cannot cover the
-   request, then the completion is sent. 413 compacts once and retries, 429 waits
-   for the provider's `retry-after`, 5xx backs off with jitter, and a 400 about
-   `max_tokens` switches to `max_completion_tokens`. Usage is recorded
-   (reported first, estimate only as a fallback) and the chars/token calibration
-   is updated.
+   is over the known-window threshold (or an explicit absolute threshold).
+   Under threshold the normal tools-enabled payload is replayed verbatim.
+5. **Provider call** (`src/agent.py`) — no local rate-limit guard or minute
+   pacing. Context overflow compacts once; 429 and transient failures back off
+   reactively using provider headers. Usage is recorded and the chars/token
+   calibration is updated.
 7. **Response handling** — native `tool_calls` are executed; otherwise two text
    protocols are parsed as a fallback (a bare JSON object, and the MiniMax
    XML-ish serialization with its token noise). Arguments are validated against
@@ -113,10 +105,7 @@ flowchart TD
     AC -- under threshold --> ME[Measure complete request]
     CH --> ME
     ME -- does not fit --> BX[BudgetExceeded: turn refused]
-    ME -- fits --> GU{Daily usage guard}
-    GU -- blocked --> BX
-    GU -- ok --> PC[Pace against rate-limit headers]
-    PC --> LLM[Chat completion]
+    ME -- fits --> LLM[Chat completion]
     LLM -- 413 --> CH
     LLM -- 429 --> WAIT[Wait retry-after] --> LLM
     LLM -- 5xx --> BACK[Bounded backoff] --> LLM
@@ -130,7 +119,7 @@ flowchart TD
 
 | File | Contents | Owner |
 |---|---|---|
-| `<state>/session.json` | Conversation history | `src/session.py` |
+| `<state>/sessions/<id>.json` | Conversation history | `src/session.py` |
 | `<state>/models.json` | Active model per provider | `src/models.py` |
 | `<state>/usage.json` | Today's request/token counters per `provider:model` | `src/usage.py` |
 | `<state>/tokenizer.json` | Learned chars-per-token ratios per model | `src/tokenization.py` |
@@ -148,9 +137,10 @@ non-fatal.
   (`exact` / approximate) and are never written to history or accounting as if
   the provider had reported them. Reported usage is preferred everywhere it
   exists.
-- **Request budget vs. daily allowance.** `src/budget.py` decides whether a
-  request *may be sent* (size); `src/usage.py` decides whether the *account* can
-  absorb it (rate limits). A local budget never overrides a provider limit.
+- **Request budget vs. usage accounting.** `src/budget.py` and
+  `src/model_catalog.py` decide whether a request fits the model's context
+  window; `src/usage.py` only records what was used locally. Rate limits stay
+  with the provider and are handled reactively through HTTP 429 responses.
 - **Harness state vs. agent files.** Memory and conversation history live outside
   the workspace; `save_memory` is an in-process compatibility alias for
   `memory_save`. This separation avoids repository pollution and keeps file tools

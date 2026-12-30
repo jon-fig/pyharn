@@ -13,21 +13,20 @@ The harness deliberately keeps these apart:
    provenance (exact tokenizer vs. approximate fallback).
 2. **Reported usage** — what the provider returned in `response.usage`. This is
    what history accounting prefers.
-3. **Budget** — what the request is checked against (context window, input
-   ceiling, rate-limit buckets).
+3. **Context budget** — the model's context window from the cached `models.dev`
+   catalog or an explicit environment override.
 
-An estimate is never presented as provider-reported usage, and a local budget
-never silently overrides a provider limit.
+An estimate is never presented as provider-reported usage.
 
 ## Context window vs. input/output limits
 
 - The **context window** is the model's total capacity (input + reserved
   output together).
-- `MAX_INPUT_TOKENS` (default 6,500) is the harness's ceiling on the estimated
-  request body.
-- `MAX_OUTPUT_TOKENS` (default 4,000) is the generation cap *requested* from the
-  model; `src/models.py` clamps it per model/provider, so a lower
-  model-specific or provider-specific maximum always wins.
+- Context metadata comes from the cached `models.dev` catalog. A known context
+  window informs compaction; an unknown model has no guessed input ceiling and
+  skips proactive auto-compaction.
+- `max_tokens` is omitted unless `MAX_OUTPUT_TOKENS` (or a provider/model
+  override) is explicitly set.
 
 ## Token estimation and tokenizer selection
 
@@ -101,83 +100,51 @@ from the environment replaced. The payload kept in memory is never mutated.
 
 ## Conversation history management
 
-`compact_history` in `src/budget.py` collapses every tool exchange (an assistant
-message with `tool_calls` plus its tool replies) except the newest
-`HISTORY_KEEP_EXCHANGES` (default 2):
+Compaction prices the **complete request** (system prompt including workspace
+rules, tool schemas and history). With `AUTO_COMPACT=auto` it triggers above
+85% of the known context window (891,289 tokens for 1,048,576 context).
+`AUTO_COMPACT_THRESHOLD` overrides this with a ratio or absolute token count.
+Unknown models skip proactive compaction unless given an absolute threshold;
+env overrides win over catalog values.
+`AUTO_COMPACT_TARGET` defaults to 65%; manual compaction of an unknown window
+uses the measured request size as its basis.
 
-- long string arguments keep their head (160 chars) with an explicit
-  `[N chars collapsed]` marker;
-- assistant prose is truncated to 240 chars;
-- each old tool result becomes one line: the call happened, the original size in
-  KB, and — at the `summary` detail level — the result's first line (a header
-  row, a row count, a saved path). Errors are preserved (truncated to 240
-  chars), never summarised away, because the model may still need to correct
-  them.
+The recent suffix has a keep budget of 25% of the input window, up to 16,384
+tokens. Tool calls and replies stay together. Oldest unprotected tool exchanges
+are shortened first: long string arguments retain 160 characters and results
+retain the first line and original size (errors retain up to 240 characters).
+Only edits saving at least four estimated tokens are applied. System text,
+schemas, user messages and assistant prose are preserved. If these or recent
+messages prevent reaching the target, the result reports that limitation.
+Under threshold the ordinary tools-enabled request replays history verbatim.
 
-Already-collapsed messages are never rewritten again (repeated compaction is
-idempotent), user messages and assistant prose are never rewritten, and the full
-text stays on disk where the agent should re-read it anyway.
-
-## Automatic compaction
-
-`maybe_auto_compact` prices the **complete** request (system prompt + tool
-schemas + every message) first, then decides:
-
-- Eligibility: `AUTO_COMPACT` enabled (default) **and** at least
-  `AUTO_COMPACT_MIN_TURNS` user turns (default 2) **and** the measured request
-  exceeds `AUTO_COMPACT_THRESHOLD` (default `0.6` = 60% of the input budget; a
-  value above 1 is an absolute token count).
-- Target: collapse older tool exchanges until `AUTO_COMPACT_TARGET` (default
-  `0.5`) is reached or no meaningful reduction remains.
-- Progression: cheap first (`summary` keeps each result's first line), then
-  aggressive (`terse` drops it). The newest exchange is never collapsed during
-  automatic compaction — only hard fitting may go to zero as a last resort.
-- A compaction that saves fewer than 4 tokens is neither applied nor retried.
-- The floor: the smallest request the policy can produce is measured too. When
-  most of the request is protected text (system prompt, tool schemas, user
-  messages, assistant prose, newest exchange), the log names that floor instead
-  of pretending the target is reachable.
-
-When the request still does not fit after everything, the turn is refused with a
-clear `BudgetExceeded` message instead of sending something the provider will
-reject. `/compact` runs the same collapse on demand; `AUTO_COMPACT=0` disables
-the automatic path.
+`/compact [target_tokens]` uses the same policy on demand, including when
+`AUTO_COMPACT=off`. The optional positive integer replaces the default target.
+The command reports estimated tokens before, after and saved.
 
 ## Request sizing and pre-flight checks
 
-`build_payload` tries progressively stronger compactions
-(`HISTORY_KEEP_EXCHANGES` → 1 → 0 exchanges kept verbatim) until the estimated
-input fits the budget. If nothing fits, the smallest attempt is returned with
-`fits=False`. As a further fallback the request is priced and sent **without**
-the tool block, which is the cheapest way to still get an answer when the
-conversation alone is close to the limit.
+If the request still exceeds its hard limit, the agent prices a plain-text
+copy without tools. If that also exceeds the budget it refuses the request.
 
 Before the request is sent:
 
-- **Size check** — estimated input must be within the model's input budget;
-  otherwise `BudgetExceeded`.
-- **Daily guard** — the projected request (estimated input + reserved output)
-  is added to today's totals and checked against bundled RPD/TPD limits. The
-  check is projective so the last request that fits cannot push usage over the
-  limit. Cached prompt tokens are excluded from the daily token check, matching
-  how the provider counts.
-- **Pacing** — the provider's `x-ratelimit-remaining-tokens` /
-  `x-ratelimit-reset-tokens` headers are tracked per provider/model. When the
-  remaining window cannot cover the next request, the harness waits out the
-  window (capped at 60 s) instead of provoking a 429.
+- **Size check** — estimated input must be within the known context window;
+  otherwise `BudgetExceeded`. Unknown models defer to reactive provider errors.
+- No local rate-limit guard, proactive sleep or generation-cap adjustment is
+  made from provider headers. Rate limits are handled reactively on HTTP 429.
 
 ## HTTP responses
 
-| Response | Handling |
-|---|---|
-| **413** (request too large) | Compacts the entire history once (nothing kept verbatim) and retries; if it still does not fit, the turn fails. |
-| **429** (rate limited) | Waits for the provider's own hint — `retry-after` or `x-ratelimit-reset-tokens`, which accepts durations like `7.66s` or `1m2.4s` — falling back to an exponential delay (2 s doubling, capped at 60 s). |
-| **5xx** | Bounded backoff (starts at 2 s, doubles up to 60 s, plus jitter). |
-| **400** rejecting `max_tokens` | Switches to `max_completion_tokens` and retries once. |
-
-Retries are bounded by `LLM_MAX_RETRIES` (default 2) *per response class* in the
-loop; the OpenAI SDK itself is built with `max_retries=0` so these decisions are
-made visibly in the agent loop, not inside the SDK.
+- Context-length rejection (including HTTP 413): shorten tool history once and
+  retry once, even with proactive compaction disabled. A second overflow fails.
+- HTTP 429: at most three attempts, honoring `Retry-After` or reset durations.
+- HTTP 500/502/503/504 and connection/timeouts: at most five attempts, with
+  exponential backoff (1 second doubling plus jitter, capped at 20 seconds) or
+  the provider's `Retry-After`. Ctrl-C stops immediately. Ordinary client errors
+  propagate; a rejected tool transcript gets one flattened plain-text fallback.
+- The OpenAI SDK has a numeric timeout (`LLM_TIMEOUT`, default 60 seconds) and
+  `max_retries=0`; pyharn owns the retries.
 
 ## Output and daily limits
 
@@ -195,18 +162,13 @@ made visibly in the agent loop, not inside the SDK.
 ## Daily usage accounting
 
 `src/usage.py` counts requests and tokens per provider/model per day in
-`<state>/usage.json`, keyed by UTC date (matching providers that reset at
-midnight UTC). Two kinds of tokens are stored **separately**:
+`<state>/usage.json`, keyed by UTC date. Two kinds of tokens are stored
+**separately**:
 
 - **reported** — accumulated from `response.usage`;
 - **estimated** — the local estimate, used only when the provider returned no
   usable total, never double-counted.
 
-The guard compares *billable* usage (total minus cached tokens) plus the
-projection against the RPD/TPD limits and refuses a projected violation with the
-reset time (midnight UTC). The counters are local to this machine: they are a
-guard rail, not a billing system, and a second machine using the same key is
-invisible to them.
-
-`/model` reports today's usage with the same reported/estimated distinction
-(`usage.describe`).
+There is no local daily quota guard. The counters are local visibility only:
+they are not billing, and rate limits stay with the provider. `/model` reports
+today's usage with the same reported/estimated distinction (`usage.describe`).

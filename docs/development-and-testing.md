@@ -74,12 +74,13 @@ Run one test module with
 |---|---|
 | `tests/test_agent_limits.py` | Iteration limits, per-turn tool-call cap, duplicate-call handling |
 | `tests/test_argument_validation.py` | Harness-side argument validation and workspace path errors |
-| `tests/test_budgets.py` | Per-provider/model request budgets and their clamping |
+| `tests/test_budgets.py` | Catalog-backed context budgets and explicit environment overrides |
 | `tests/test_calibration.py` | Chars/token calibration learning and clamping |
 | `tests/test_compaction.py` | Auto-compaction eligibility, thresholds, targets, preservation rules, idempotency, unreachable targets |
 | `tests/test_config_defaults.py` | Configuration defaults checked against `.env.example` |
 | `tests/test_environment_tools.py` | `python_environment_info`, requirement parsing, import-name resolution, install approval flow |
 | `tests/test_mcp_lifecycle.py` | Bridge lifecycle: startup failure reporting, dead-bridge replacement, truncation |
+| `tests/test_model_catalog.py` | Cached `models.dev` metadata, 24h TTL, offline fallback, aliases, overrides and `/models` output |
 | `tests/test_provider_retries.py` | 413 compaction retry, 429 retry-after waiting, bounded 5xx backoff |
 | `tests/test_provider_compat.py` | Gemini preset/catalog metadata and `extra_content` thought-signature round-tripping |
 | `tests/test_readline_editing.py` | Line-editing import behaviour in the REPL |
@@ -90,7 +91,7 @@ Run one test module with
 | `tests/test_tool_call_parsing.py` | Native, bare-JSON and MiniMax text tool-call parsing |
 | `tests/test_tool_output_truncation.py` | Middle truncation, including the truncated-JSON marker |
 | `tests/test_unified_env.py` | Server resolution from the active environment **plus a live-server check** that both Python tools and the package query use the harness interpreter |
-| `tests/test_usage_guard.py` | The projected daily usage guard (RPD/TPD) |
+| `tests/test_usage_accounting.py` | Daily reported/estimated usage accounting |
 | `tests/test_usage_report.py` | Normalisation of provider-reported token usage |
 | `tests/test_workspace_context.py` | AGENTS.md caps/static prefix, on-demand memory, `/mem`, live `/cd`, `/context` breakdown/redaction |
 
@@ -132,9 +133,10 @@ them. Add durable dependencies to `pyproject.toml` instead.
 
 ## Conventions for contributions
 
-- Tests do not call an LLM API. Tokenizer tests may download tiktoken encoding
-  data on first use if it is not already cached. The unified-environment test
-  spawns the real local server and skips cleanly when it is unavailable.
+- Tests do not call an LLM API or `models.dev`; catalog tests use a local JSON
+  fixture and mocked fetches. Tokenizer tests may download tiktoken encoding data
+  on first use if it is not already cached. The unified-environment test spawns
+  the real local server and skips cleanly when it is unavailable.
 - `tests/test_config_defaults.py` cross-checks defaults against `.env.example`,
   so changing a default means updating both.
 - Best-effort writers (usage, calibration, session) must treat a read-only

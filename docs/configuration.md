@@ -8,7 +8,10 @@ flag, cwd is selected; inside the pyharn source checkout, `<checkout>/workspace`
 is the safe development fallback and is created lazily at startup.
 
 State defaults to
-`${XDG_DATA_HOME:-~/.local/share}/pyharn/<workspace-slug>-<short-hash>/`.
+`${XDG_DATA_HOME:-~/.local/share}/pyharn/<workspace-slug>-<short-hash>/`. The
+shared `models.dev` catalog cache lives one level up at
+`${XDG_DATA_HOME:-~/.local/share}/pyharn/models-dev-cache.json` (overridable with
+`PYHARN_MODELS_DEV_CACHE` / `MODELS_DEV_CACHE_FILE`).
 `PYHARN_STATE_DIR` overrides the entire state directory, including in tests.
 State must be outside the selected workspace. `<state>` below means that
 resolved directory. It holds session, memory, backup, model selection, usage,
@@ -18,7 +21,7 @@ demand; importing config does not create any files or directories.
 Old `.agent/` and `workspace/memory.md` files are not migrated automatically.
 To retain old state, copy the desired files into the selected state directory
 before starting a session. `/cd PATH` switches runtime paths, saves the outgoing
-session, reloads the incoming `AGENTS.md` and restarts the tool server; model
+session, starts fresh in the destination, reloads the incoming `AGENTS.md` and restarts the tool server; model
 overrides and tokenizer/calibration caches are reset. With an exact
 `PYHARN_STATE_DIR` override, the initial workspace keeps that directory and
 additional workspaces in this REPL use `workspaces/<slug>-<hash>/` beneath it.
@@ -60,18 +63,17 @@ Precedence per value: `NAME_*` → `AI_*` → built-in preset. See
 | `MODEL_CONTEXT_WINDOW` | *(none)* | Global context-window override when no per-model/provider value applies. |
 | `NAME_CONTEXT_WINDOW` | *(none)* | Context window for one provider. |
 | `MODEL_<TAG>_CONTEXT_WINDOW` | *(none)* | Context window for one model (`<TAG>` = model id upper-cased, non-alphanumerics → `_`). |
-| `NAME_MAX_INPUT_TOKENS` / `MODEL_<TAG>_MAX_INPUT_TOKENS` | *(none)* | Input ceiling override for a provider / model. |
-| `NAME_MAX_OUTPUT_TOKENS` / `MODEL_<TAG>_MAX_OUTPUT_TOKENS` | *(none)* | Output cap override for a provider / model. |
-| `NAME_TPM` / `NAME_RPM` / `NAME_RPD` / `NAME_TPD` | *(none)* | Rate-limit overrides for a provider; otherwise bundled metadata (Groq free-plan limits; Gemini rate limits are unset) applies. |
-| `MAX_INPUT_TOKENS` | `6500` | Global input ceiling for the estimated request body. |
-| `MAX_OUTPUT_TOKENS` | `4000` | Generation cap requested from the model; clamped per model/provider. |
-| `OLLAMA_MAX_INPUT_TOKENS` | `32000` | Input budget for local providers (no per-minute ceiling). |
+| `NAME_MAX_OUTPUT_TOKENS` / `MODEL_<TAG>_MAX_OUTPUT_TOKENS` | *(none)* | Explicit output cap override; wins over catalog metadata. |
+| `MAX_OUTPUT_TOKENS` | *(unset)* | Global explicit `max_tokens` override; wins over catalog metadata. |
 | `MODEL_DISCOVERY_TIMEOUT` | `20` | Seconds for the `GET /models` discovery call. |
-| `LLM_TIMEOUT` | `120` | Seconds for a chat completion. |
+| `MODELS_DEV_URL` | `https://models.dev/api.json` | Source of cached model metadata. |
+| `MODELS_DEV_TIMEOUT` | `8` | Fetch timeout in seconds for `models.dev`. |
+| `PYHARN_MODELS_DEV_CACHE` / `MODELS_DEV_CACHE_FILE` | `${XDG_DATA_HOME:-~/.local/share}/pyharn/models-dev-cache.json` | Shared catalog cache path override (24h TTL). |
+| `LLM_TIMEOUT` | `60` | Numeric SDK timeout in seconds. SDK retries are disabled. |
 
-Budget precedence: `MODEL_<TAG>_*` → `NAME_*` → bundled metadata → globals.
-Output and input are additionally clamped by the context window and the TPM
-bucket (never below a 400-token minimum input, with 200 tokens of headroom).
+Context metadata comes from the cached `models.dev` catalog unless a provider,
+model or global environment override is set. Rate limits are not configured
+locally; providers are handled reactively through HTTP 429 responses.
 
 ## Token budgeting and compaction
 
@@ -79,11 +81,9 @@ bucket (never below a 400-token minimum input, with 200 tokens of headroom).
 |---|---|---|
 | `TOOL_OUTPUT_MAX_CHARS` | `4000` | **Character** cap on one tool result as it enters history (middle-truncated). |
 | `MEMORY_MAX_CHARS` | `1200` | Character cap for per-workspace notes returned on demand. |
-| `HISTORY_KEEP_EXCHANGES` | `2` | Recent tool exchanges replayed verbatim; older ones are collapsed. |
-| `AUTO_COMPACT` | on (`1`) | Enables automatic compaction on the request path. |
-| `AUTO_COMPACT_MIN_TURNS` | `2` | Eligibility starts at this many user turns. Legacy spelling `AUTOCOMPACT_AFTER_TURNS` is still accepted. |
-| `AUTO_COMPACT_THRESHOLD` | `0.6` | Compaction fires above this fraction of the input budget (values above 1 = absolute tokens). Legacy spelling `AUTOCOMPACT_TOKEN_FRACTION` is still accepted. |
-| `AUTO_COMPACT_TARGET` | `0.5` | Compaction stops once the request is at or below this fraction. |
+| `AUTO_COMPACT` | `auto` | Set `off` for manual `/compact` only; boolean spellings still work. |
+| `AUTO_COMPACT_THRESHOLD` | `0.85` | Trigger above this fraction or absolute token count (>1), of the known model context; unknown windows need an absolute threshold. Legacy `AUTOCOMPACT_TOKEN_FRACTION` is accepted. |
+| `AUTO_COMPACT_TARGET` | `0.65` | Target fraction or token count, capped at the trigger. `/compact [target_tokens]` can supply its own target. |
 
 ## Agent iteration and tool execution
 
@@ -92,7 +92,7 @@ bucket (never below a 400-token minimum input, with 200 tokens of headroom).
 | `MAX_ITERATIONS` | `8` | Model calls per user turn. |
 | `MAX_TOOL_CALLS_PER_TURN` | `20` | Tool *executions* per user turn (one model call can request many). |
 | `DEDUPE_TOOL_CALLS` | `0` | By default identical calls re-execute (results can differ). `1`/`true`/`yes`/`on` replays the earlier result instead. |
-| `LLM_MAX_RETRIES` | `2` | Retries per response class in the agent loop (413 shrink, 429 wait, 5xx backoff). The OpenAI SDK itself is built with `max_retries=0`. |
+| `LLM_MAX_RETRIES` | `4` | Up to four retries after a transient failure (five attempts total). HTTP 429 allows two retries. The OpenAI SDK itself is built with `max_retries=0`. |
 
 Native repository tools share `TOOL_OUTPUT_MAX_CHARS` for their result caps:
 `glob` defaults to 200 results and `grep` to 100 (both capped at 1,000), grep
@@ -113,9 +113,9 @@ one file per call atomically and never overwrites on a preimage mismatch.
 
 Specs: `tiktoken:<encoding>`, `approx[:chars_per_token]`, `hf:<repo>`,
 `file:<path>`. The `hf:`/`file:` forms need the optional `tokenizers` package;
-without it they degrade to the approximate tokenizer. There is no usage-related
-configuration beyond this: counters live in `<state>/usage.json` and reset
-automatically at midnight UTC.
+without it they degrade to the approximate tokenizer. Usage counters live in
+`<state>/usage.json` and reset automatically at midnight UTC; there are no local
+rate-limit variables.
 
 ## MCP server configuration and timeouts
 
@@ -147,7 +147,7 @@ Note that `workspace/` is **not** a security boundary by itself; see
 
 | Variable | Default | Purpose |
 |---|---|---|
-| `DEBUG_TOKENS` | `0` | Logs estimated vs. reported usage per request, rate-limit headroom, and why an eligible compaction reduced nothing. Also settable with `--debug-tokens`. |
+| `DEBUG_TOKENS` | `0` | Logs estimated vs. reported usage per request, provider rate-limit headers, and why an eligible compaction reduced nothing. Also settable with `--debug-tokens`. |
 
 ## CLI flags (not environment variables)
 
@@ -158,5 +158,7 @@ Note that `workspace/` is **not** a security boundary by itself; see
 | `--list-models` | Print the provider's catalogue and exit. |
 | `--list-providers` | Print configured providers and exit. |
 | `--debug-tokens` | Enable token logging for this run. |
-| `--no-session` | Start empty; do not load or save `<state>/session.json` for this process. |
+| `--no-session` | Start empty without reading or writing saved chats. |
+| `-c`, `--continue` | Resume the latest saved chat; otherwise startup is fresh. |
+| `-s ID`, `--session ID` | Resume a session by ID or unique prefix. |
 | `--workspace PATH`, `-C PATH` | Select the target workspace. |
