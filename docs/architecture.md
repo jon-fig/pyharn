@@ -17,7 +17,9 @@ and tool calls against one OpenAI-compatible endpoint.
 | Module | Responsibility |
 |---|---|
 | `src/main.py` | CLI entry point, REPL, slash commands, session persistence calls |
-| `src/agent.py` | The agentic loop: system prompt, request lifecycle, retries, tool-call parsing and dispatch |
+| `src/agent.py` | Slim turn orchestrator: static prompt, tool dispatch, gates, iteration loop and public API re-exports |
+| `src/tool_parsing.py` | Native/JSON/MiniMax tool-call parsing, message/argument normalization and path validation |
+| `src/provider_calls.py` | Payload preparation, no-tools flattening, timeout/retry loop and usage recording |
 | `src/llm_client.py` | OpenAI-compatible client factory (`max_retries=0`) and `GET /models` discovery |
 | `src/providers.py` | Provider registry: turns a provider name into base URL + API key + model |
 | `src/model_catalog.py` | Cached `models.dev` metadata with 24h TTL and offline fallback |
@@ -28,10 +30,13 @@ and tool calls against one OpenAI-compatible endpoint.
 | `src/usage_report.py` | Normalises provider-reported token usage into one `TokenUsage` value |
 | `src/mcp_client.py` | Stdio MCP bridge: spawns the server, exposes tools, truncates output |
 | `src/environment.py` | `python_environment_info` diagnostic and approval-gated `install_package` |
-| `src/approval.py` | The yes/no gate used by package installation |
+| `src/approval.py` | Unified `ask`/`allow`/`deny` gate with session allows and no `readline` import |
+| `src/command_runner.py` | Workspace-scoped `run_command`: bounded cwd, JSON result, timeout/group cleanup |
+| `src/sandbox.py` | Optional bubblewrap restricted executor with fail-closed probing |
+| `src/checkpoints.py` | Per-turn file snapshots under `<state>/checkpoints/` for `/undo` |
 | `src/memory.py` | Capped, atomic writer for `<state>/memory.md` and `/mem` helper |
 | `src/repo_tools.py` | Bounded native `glob`, `grep`, ranged `read_file`, `apply_patch`, read-only Git tools |
-| `src/native_tools.py` | Provider schemas and dispatch table for native repository/state tools |
+| `src/native_tools.py` | Provider schemas and dispatch table for native repository/state/command tools |
 | `src/repo_context.py` | Loads capped root `AGENTS.md` for the active workspace |
 | `src/context_view.py` | `/context` block estimates, reported usage and redacted request dump |
 | `src/workspace.py` | Validates and performs live `/cd` workspace transitions |
@@ -50,32 +55,36 @@ and tool calls against one OpenAI-compatible endpoint.
    capped and placed after the static text so the
    cacheable prefix stays byte-identical across iterations. The server's Python
    session is reset so state cannot leak between turns.
-4. **Request preparation** (`src/budget.py`, `src/models.py`) — the complete
+4. **Request preparation** (`src/budget.py`, `src/models.py`, `src/provider_calls.py`) — the complete
    request (system prompt + tool schemas + history) is measured with a
    model-aware tokenizer. Automatic compaction runs first if the measured request
    is over the known-window threshold (or an explicit absolute threshold).
    Under threshold the normal tools-enabled payload is replayed verbatim.
-5. **Provider call** (`src/agent.py`) — no local rate-limit guard or minute
-   pacing. Context overflow compacts once; 429 and transient failures back off
-   reactively using provider headers. Usage is recorded and the chars/token
-   calibration is updated.
+5. **Provider call** (`src/provider_calls.py`) — no local rate-limit guard or
+   minute pacing. Context overflow compacts once; 429 and transient failures
+   back off reactively using provider headers. Usage is recorded and the
+   chars/token calibration is updated.
 7. **Response handling** — native `tool_calls` are executed; otherwise two text
    protocols are parsed as a fallback (a bare JSON object, and the MiniMax
    XML-ish serialization with its token noise). Arguments are validated against
    the advertised schema, path arguments are normalised and checked, and results
    are appended as `role:"tool"` messages.
 8. **Tool execution** — MCP tools go through the stdio bridge
-   (`src/mcp_client.py`); native repo tools, memory and `python_environment_info` are handled
-   in-process by the harness; `install_package` is intercepted and routed through
-   the approval gate, then installed with `uv pip install` into the active
-   interpreter. Duplicate calls re-execute by default (opt-in dedup) and a
-   per-turn execution cap bounds how many run.
+   (`src/mcp_client.py`); native repo tools, `run_command`, memory and
+   `python_environment_info` are handled in-process. Unified approval gates in
+   dispatch cover `file_write`, `shell`, `package_install`, `network` and
+   `external_mcp`; session allows live in memory and clear on `/new`, `/clear`,
+   `/cd` and exit. Before the first file mutation in a turn, checkpoints snapshot
+   only the affected files under `<state>/checkpoints/`. Duplicate calls
+   re-execute by default (opt-in dedup) and a per-turn execution cap bounds how
+   many run.
 9. **Loop and answer** — the loop repeats until the model returns text with no
-   tool calls, or the final iteration is reached. The last iteration runs
-   without tools and with an appended note telling the model to summarise.
-   Truncated answers get a visible marker; a truncated tool call is never
-   executed and the turn fails loudly (`AgentError`) rather than saving a fake
-   answer as history.
+   tool calls, or the iteration or tool-call cap is reached. The forced final
+   turn runs without tools and with an appended note requiring an honest report
+   of what completed, what remains undone, and that no further edits ran. A CLI
+   notice names the reached limit. Truncated answers get a visible marker; a
+   truncated tool call is never executed and the turn fails loudly (`AgentError`)
+   rather than saving a fake answer as history.
 
 ## Workspace switching and context visibility
 
@@ -126,6 +135,7 @@ flowchart TD
 | `<state>/memory.bak` | Previous memory | `src/memory.py` |
 | `<state>/memory.md` | Workspace notes retrieved on demand | `src/memory.py` |
 | `<state>/context.json` | Optional default `/context save` redacted request dump | `src/context_view.py` |
+| `<state>/checkpoints/<id>/` | Turn manifest, backup bytes and post-edit hashes for `/undo` (bounded) | `src/checkpoints.py` |
 
 All state files are written atomically (temp file + `os.replace`), and every
 best-effort writer treats a read-only or missing state directory as
@@ -141,11 +151,12 @@ non-fatal.
   `src/model_catalog.py` decide whether a request fits the model's context
   window; `src/usage.py` only records what was used locally. Rate limits stay
   with the provider and are handled reactively through HTTP 429 responses.
-- **Harness state vs. agent files.** Memory and conversation history live outside
-  the workspace; `save_memory` is an in-process compatibility alias for
-  `memory_save`. This separation avoids repository pollution and keeps file tools
-  from reaching harness state; it does not restrict arbitrary Python's host
-  filesystem access.
+- **Harness state vs. agent files.** Memory, conversation history and
+  checkpoints live outside the workspace; `save_memory` is an in-process
+  compatibility alias for `memory_save`. This separation avoids repository
+  pollution and keeps file tools from reaching harness state; it does not
+  restrict arbitrary Python's host filesystem access. Undo never runs blind
+  `git checkout`, `git restore` or `git reset --hard`.
 - **Stable prompt prefix.** The static system prompt never depends on workspace
   contents. Capped `AGENTS.md` content is appended after it and loaded once per
   activation, keeping the cacheable prefix byte-identical across workspaces.

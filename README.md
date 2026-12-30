@@ -4,9 +4,11 @@ A local, single-process coding agent with no external orchestration. It runs an
 OpenAI-compatible chat model in a tool loop with native repository tools and an
 [MCP](https://modelcontextprotocol.io) server for Python execution.
 
-**Execution is workspace-oriented, not sandboxed.** In trusted/local mode,
-Python tools run with the host user's filesystem and network access. File-tool
-path checks are not OS isolation; use an external sandbox launcher when needed.
+**Execution is workspace-oriented.** In trusted/local mode (the default),
+Python tools and `run_command` use the host user's filesystem and network
+access. File-tool path checks are not OS isolation; optional restricted mode
+wraps `run_command` in bubblewrap (`EXEC_SANDBOX_MODE=restricted`) and fails
+closed when `bwrap` or user namespaces are unavailable.
 
 ## Workspace and state
 
@@ -31,9 +33,11 @@ migrated or deleted.
   providers or models at runtime keeps the conversation.
 - **Repository-aware coding loop** — native `glob`/`grep`, ranged `read_file`,
   strict `apply_patch`, read-only `git_status`/`git_diff`, root `AGENTS.md` rules,
-  and on-demand per-workspace memory. Python code/files and new-file writes use
-  MCP; package installs require your approval. Argument validation and
-  self-correcting errors apply throughout.
+  and on-demand per-workspace memory, plus a workspace-scoped `run_command`
+  with bounded time/output and process-group cleanup. Python code/files use MCP;
+  package installs and other mutating actions go through unified ask/allow/deny
+  approvals. `/undo` reverts the latest turn's agent file edits safely.
+  Argument validation and self-correcting errors apply throughout.
 - **Token discipline** — a model-aware token estimate, cached `models.dev`
   model metadata, `/context` block breakdown with redacted request export,
   history compaction, tool-output truncation, pre-flight refusals, and reactive
@@ -108,6 +112,8 @@ Then start with the environment's interpreter:
 | `/model <id\|#>` | Switch model (id, or a number from the last list) |
 | `/provider` | Show the active endpoint and every provider configured here |
 | `/provider <name>` | Switch provider for this session (the conversation is kept) |
+| `/undo` | Revert agent-owned file edits from the latest turn checkpoint |
+| `/undo list` (`/checkpoints`) | List saved checkpoints with timestamp, label and paths; `/undo --force` overrides hash checks |
 | `/compact [target_tokens]` | Shorten older tool exchanges toward the default or specified token target |
 | `/new` | Save this chat and start a fresh one |
 | `/clear` | Discard the current chat and its saved copy; other chats stay available |
@@ -124,8 +130,9 @@ the latest chat, or `-s ID` / `--session ID` for a specific ID or unique prefix.
 Non-empty chats are saved atomically in `<state>/sessions/<id>.json`. On first
 use an old `session.json` is imported into an empty archive and kept as backup.
 `--no-session` disables archive access, including migration and deletion.
-Ctrl-C during a turn discards its incomplete transcript; it cannot undo tool
-operations already performed. Resuming also removes incomplete crash tails.
+Ctrl-C during a turn discards its incomplete transcript; use `/undo` to revert
+file edits from the latest checkpoint (shell side effects from `run_command`
+are not automatically rolled back). Resuming also removes incomplete crash tails.
 
 ## Providers
 
@@ -154,9 +161,11 @@ overrides: [docs/providers-and-models.md](docs/providers-and-models.md).
   `<state>/memory.md`; `memory_read` retrieves them on demand (never injected
   automatically). `/mem show|add|clear` manages the same external notes; the
   previous version is backed up to `<state>/memory.bak` before every save.
-- **MCP tooling** — tools are discovered at runtime from the server, filtered
-  and compressed for the wire, with package installs gated by an explicit
-  terminal prompt. See [docs/tools-and-mcp.md](docs/tools-and-mcp.md).
+- **MCP tooling and approvals** — tools are discovered at runtime from the
+  server, filtered and compressed for the wire. Unified `ask`/`allow`/`deny`
+  policies gate file writes, shell commands, package installs and external/network
+  actions; headless `ask` denies by default, and interactive prompts offer yes
+  once, session allow or no. See [docs/tools-and-mcp.md](docs/tools-and-mcp.md).
 - **Configuration** — every tunable is an environment variable, documented with
   defaults in [docs/configuration.md](docs/configuration.md) and
   [.env.example](.env.example).
@@ -173,7 +182,9 @@ overrides: [docs/providers-and-models.md](docs/providers-and-models.md).
 ├── workspace/              # lazy development-checkout workspace (no harness state)
 └── src/
     ├── main.py             # CLI, slash commands, provider/model switching
-    ├── agent.py            # tool loop, retries, text tool-call fallbacks
+    ├── agent.py            # slim turn loop, prompt, dispatch, public API
+    ├── tool_parsing.py     # tool-call parsing, argument and message normalization
+    ├── provider_calls.py   # payload prep, no-tools fallback, retries and usage
     ├── llm_client.py       # OpenAI-compatible client factory + model discovery
     ├── providers.py        # provider presets and env resolution
     ├── model_catalog.py    # cached models.dev metadata (24h TTL, offline fallback)
@@ -184,7 +195,10 @@ overrides: [docs/providers-and-models.md](docs/providers-and-models.md).
     ├── usage_report.py     # normalised provider-reported token usage
     ├── mcp_client.py       # stdio MCP bridge with output truncation
     ├── environment.py      # environment diagnostic + approved uv package install
-    ├── approval.py         # harness-enforced yes/no before a mutating call
+    ├── approval.py         # unified ask/allow/deny permission gate
+    ├── command_runner.py   # bounded workspace run_command + cleanup
+    ├── sandbox.py          # optional bwrap restricted command sandbox
+    ├── checkpoints.py      # per-turn file checkpoints and /undo
     ├── memory.py           # capped, atomic external notes + /mem helper
     ├── repo_tools.py       # bounded native glob/grep/read/patch/git tools
     ├── native_tools.py     # native tool schemas and dispatch table
@@ -198,11 +212,11 @@ overrides: [docs/providers-and-models.md](docs/providers-and-models.md).
 
 ## Known limitations
 
-- **`workspace/` is not a security boundary.** It is a working directory, not an
-  OS-level sandbox: `run_python_code` executes real Python with the host user's
-  filesystem and network access. Wrap the MCP server with a launcher you trust
-  (`MCP_SANDBOX_COMMAND` / `MCP_SANDBOX_ARGS`, e.g. bwrap/firejail/nsjail) when
-  that matters — see [docs/tools-and-mcp.md](docs/tools-and-mcp.md).
+- **`workspace/` is not a security boundary by itself.** `run_python_code`
+  executes real Python with the host user's filesystem and network access even
+  when `run_command` uses restricted `bwrap` mode. Wrap the MCP server with a
+  launcher you trust (`MCP_SANDBOX_COMMAND` / `MCP_SANDBOX_ARGS`) when that
+  matters — see [docs/tools-and-mcp.md](docs/tools-and-mcp.md).
 - Model discovery lists what a provider advertises, not what the key can call.
 - Models missing from the `models.dev` catalog (including local models and brand
   new ids) have unknown limits, so proactive auto-compaction is skipped and
@@ -215,8 +229,9 @@ overrides: [docs/providers-and-models.md](docs/providers-and-models.md).
   compatible tokenizer is configured via `TOKENIZER_*`.
 - A model that hangs without sending response bytes is indistinguishable from a
   slow one; the harness waits up to `LLM_TIMEOUT` (default 60 s).
-- The agent cannot install packages without explicit terminal approval, and a
-  session without a terminal denies by default.
+- Mutating and external actions cannot run without approval: headless `ask`
+  categories deny by default, and `/undo` refuses to overwrite files changed
+  after the checkpoint unless `/undo --force` is used.
 
 ## Documentation
 
