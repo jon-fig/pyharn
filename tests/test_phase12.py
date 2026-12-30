@@ -11,7 +11,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
-from src import agent, config, main as main_module, native_tools, prompt_input
+from src import agent, approval, config, main as main_module, native_tools, prompt_input
 from src.usage_report import TokenUsage
 
 
@@ -100,10 +100,15 @@ class MCPPruningTestCase(unittest.TestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
-        self.workspace = Path(temporary.name)
+        self.workspace = Path(temporary.name) / "ws"
+        self.workspace.mkdir()
+        self.state = Path(temporary.name) / "state"
         patcher = mock.patch.object(config, "WORKSPACE_DIR", self.workspace)
         patcher.start()
         self.addCleanup(patcher.stop)
+        state_patcher = mock.patch.object(config, "STATE_DIR", self.state)
+        state_patcher.start()
+        self.addCleanup(state_patcher.stop)
 
     def _bridge(self):
         names = [
@@ -177,6 +182,8 @@ class MCPPruningTestCase(unittest.TestCase):
             _, dispatch = agent.get_tooling()
         self.assertIn("1: hello", dispatch("read_file", {"path": "note.txt"}))
         self.assertIn("1: hello", dispatch("read_file", {"file_path": "note.txt"}))
+        approval.set_approver(lambda prompt: True)
+        self.addCleanup(approval.set_approver, None)
         self.assertIn(
             "Successfully wrote", dispatch("write_file", {"path": "new.txt", "content": "x"})
         )

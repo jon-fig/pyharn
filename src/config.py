@@ -38,6 +38,51 @@ def _json_list(name: str, default: list):
     return value
 
 
+def _env_flag(name: str, default: bool) -> bool:
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return default
+    return raw.strip().lower() not in ("0", "false", "no", "off", "disabled")
+
+
+def _choice(name: str, default: str, choices: tuple[str, ...], aliases: tuple[str, ...] = ()) -> str:
+    raw = None
+    for candidate in (name, *aliases):
+        value = os.getenv(candidate)
+        if value is not None and value.strip():
+            raw = value
+            break
+    if raw is None:
+        return default
+    value = raw.strip().lower()
+    if value not in choices:
+        _CONFIG_ERRORS.append(f"{name} must be one of: {', '.join(choices)}; using {default} temporarily")
+        return default
+    return value
+
+
+def _approval_mode(name: str, default: str = "ask", aliases: tuple[str, ...] = ()) -> str:
+    raw = None
+    for candidate in (name, *aliases):
+        value = os.getenv(candidate)
+        if value is not None and value.strip():
+            raw = value
+            break
+    if raw is None:
+        return default
+    value = raw.strip().lower()
+    if value in ("allow", "allowed", "yes", "on", "1", "true", "always"):
+        mode = "allow"
+    elif value in ("deny", "denied", "no", "off", "0", "false", "never"):
+        mode = "deny"
+    elif value in ("ask", "prompt", ""):
+        mode = "ask"
+    else:
+        _CONFIG_ERRORS.append(f"{name} must be one of ask, allow, deny; using {default} temporarily")
+        return default
+    return mode
+
+
 def validate_config() -> None:
     """Raise a concise startup error for malformed or unsafe scalar settings."""
     errors = list(_CONFIG_ERRORS)
@@ -47,6 +92,8 @@ def validate_config() -> None:
         ("LLM_TIMEOUT", LLM_TIMEOUT, 0.1),
         ("MODEL_DISCOVERY_TIMEOUT", MODEL_DISCOVERY_TIMEOUT, 0.1),
         ("MODELS_DEV_TIMEOUT", MODELS_DEV_TIMEOUT, 0.1),
+        ("RUN_COMMAND_TIMEOUT", RUN_COMMAND_TIMEOUT, 0.1),
+        ("RUN_COMMAND_MAX_TIMEOUT", RUN_COMMAND_MAX_TIMEOUT, 0.1),
         ("MAX_ITERATIONS", MAX_ITERATIONS, 1),
         ("MAX_TOOL_CALLS_PER_TURN", MAX_TOOL_CALLS_PER_TURN, 1),
         ("MAX_OUTPUT_TOKENS", MAX_OUTPUT_TOKENS, 1),
@@ -59,6 +106,8 @@ def validate_config() -> None:
     for name, value in (("AUTO_COMPACT_THRESHOLD", AUTO_COMPACT_THRESHOLD), ("AUTO_COMPACT_TARGET", AUTO_COMPACT_TARGET)):
         if not math.isfinite(value) or value < 0:
             errors.append(f"{name} must be a finite, non-negative number")
+    if RUN_COMMAND_TIMEOUT > RUN_COMMAND_MAX_TIMEOUT:
+        errors.append("RUN_COMMAND_TIMEOUT must not exceed RUN_COMMAND_MAX_TIMEOUT")
     if errors:
         raise ValueError("Invalid configuration:\n- " + "\n- ".join(errors))
 
@@ -245,16 +294,36 @@ MCP_SANDBOX_ARGS = _json_list("MCP_SANDBOX_ARGS", [])
 # it runs: "ask" prompts on the terminal that started the agent, "deny" refuses
 # every request. The model cannot approve its own install by writing about it.
 MCP_INSTALL_APPROVAL = os.getenv("MCP_INSTALL_APPROVAL", "ask").strip().lower() or "ask"
+# Unified permission modes for mutating or external actions (ask | allow | deny).
+# MCP_INSTALL_APPROVAL remains supported as the legacy alias for package_install.
+APPROVAL_FILE_WRITE = _approval_mode("APPROVAL_FILE_WRITE", aliases=("PYHARN_APPROVAL_FILE_WRITE",))
+APPROVAL_SHELL = _approval_mode("APPROVAL_SHELL", aliases=("PYHARN_APPROVAL_SHELL",))
+APPROVAL_PACKAGE_INSTALL = _approval_mode(
+    "APPROVAL_PACKAGE_INSTALL",
+    aliases=("PYHARN_APPROVAL_PACKAGE_INSTALL",),
+)
+if not os.getenv("APPROVAL_PACKAGE_INSTALL") and os.getenv("MCP_INSTALL_APPROVAL"):
+    APPROVAL_PACKAGE_INSTALL = _approval_mode("MCP_INSTALL_APPROVAL")
+APPROVAL_NETWORK = _approval_mode("APPROVAL_NETWORK", aliases=("PYHARN_APPROVAL_NETWORK",))
+APPROVAL_EXTERNAL_MCP = _approval_mode("APPROVAL_EXTERNAL_MCP", aliases=("PYHARN_APPROVAL_EXTERNAL_MCP",))
+
+# Sandbox and bounded command execution.
+EXEC_SANDBOX_MODE = _choice(
+    "EXEC_SANDBOX_MODE", "trusted", ("trusted", "restricted"), aliases=("PYHARN_EXEC_SANDBOX_MODE",)
+)
+EXEC_SANDBOX_NET = _env_flag("EXEC_SANDBOX_NET", False)
+RUN_COMMAND_TIMEOUT = _number("RUN_COMMAND_TIMEOUT", 60.0, float)
+RUN_COMMAND_MAX_TIMEOUT = _number("RUN_COMMAND_MAX_TIMEOUT", 300.0, float)
 
 # NOTE: every value in this module is read once, when the harness starts. Editing
 # .env while the agent is running has no effect until it is restarted (the REPL's
 # /provider and /model commands change the connection, not these limits).
 
 # ------------------------------------------------------- Token budget / LLM
-MAX_ITERATIONS = _number("MAX_ITERATIONS", 8, int)
+MAX_ITERATIONS = _number("MAX_ITERATIONS", 25, int)
 # MAX_ITERATIONS bounds model calls; one response can request many tool calls, so
 # executions get their own per-turn ceiling.
-MAX_TOOL_CALLS_PER_TURN = _number("MAX_TOOL_CALLS_PER_TURN", 20, int)
+MAX_TOOL_CALLS_PER_TURN = _number("MAX_TOOL_CALLS_PER_TURN", 40, int)
 # Identical arguments do not guarantee identical results (a clock, a random seed,
 # a file another call just wrote), so repeats execute by default. Set to 1 only
 # for providers that loop on the same call.
@@ -275,15 +344,8 @@ MODEL_DISCOVERY_TIMEOUT = _number("MODEL_DISCOVERY_TIMEOUT", 20.0, float)
 # Enforced before a request is built: one tool result and the on-demand memory cap. TOOL_OUTPUT_MAX_CHARS is a
 # *character* cap applied where tool output enters history; it is not a token
 # limit and does not have to equal MAX_OUTPUT_TOKENS.
-TOOL_OUTPUT_MAX_CHARS = _number("TOOL_OUTPUT_MAX_CHARS", 4000, int)
+TOOL_OUTPUT_MAX_CHARS = _number("TOOL_OUTPUT_MAX_CHARS", 32000, int)
 MEMORY_MAX_CHARS = _number("MEMORY_MAX_CHARS", 1200, int)
-
-
-def _env_flag(name: str, default: bool) -> bool:
-    raw = os.getenv(name)
-    if raw is None or not raw.strip():
-        return default
-    return raw.strip().lower() not in ("0", "false", "no", "off", "disabled")
 
 
 AUTO_COMPACT = _env_flag("AUTO_COMPACT", True)

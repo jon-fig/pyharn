@@ -295,13 +295,12 @@ def install_package(arguments: dict) -> str:
             "uv sync --python .venv"
         )
 
-    prompt = (
-        f"[Approval] The agent wants to install '{requirement}' into the environment "
-        f"that runs its code:\n    {config.MCP_PYTHON}\n"
-        "This changes the environment outside uv.lock; a later uv sync may remove it. "
-        "Add durable project dependencies to pyproject.toml. Approve this install?"
+    details = (
+        f"package={requirement}; environment={config.MCP_PYTHON}; "
+        "this changes the environment outside uv.lock; a later uv sync may remove it. "
+        "Add durable project dependencies to pyproject.toml."
     )
-    if not approval.request(prompt):
+    if not approval.check("package_install", details):
         return (
             f"Installation of '{requirement}' was not approved, so nothing was "
             "installed. Explain why the package is needed or find a way to finish "

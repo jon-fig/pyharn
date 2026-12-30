@@ -13,9 +13,9 @@ from unittest import mock
 from src import config
 
 EXPECTED_INT = {
-    "MAX_ITERATIONS": 8,
-    "MAX_TOOL_CALLS_PER_TURN": 20,
-    "TOOL_OUTPUT_MAX_CHARS": 4000,
+    "MAX_ITERATIONS": 25,
+    "MAX_TOOL_CALLS_PER_TURN": 40,
+    "TOOL_OUTPUT_MAX_CHARS": 32000,
     "MEMORY_MAX_CHARS": 1200,
 }
 EXPECTED_FLOAT = {
@@ -74,7 +74,7 @@ class ConfigDefaultsTestCase(unittest.TestCase):
     def test_character_limits_are_separate_from_token_limits(self):
         # A char cap is not a token cap: they are different settings and the
         # tool-output cap is not derived from the generation limit.
-        self.assertEqual(config.TOOL_OUTPUT_MAX_CHARS, 4000)
+        self.assertEqual(config.TOOL_OUTPUT_MAX_CHARS, 32000)
         self.assertIsNone(config.MAX_OUTPUT_TOKENS)
 
     def test_auto_and_off_modes(self):
@@ -120,6 +120,10 @@ class ConfigDefaultsTestCase(unittest.TestCase):
             with self.subTest(name=name):
                 self.assertIn(name, documented, f"{name} is not documented in .env.example")
                 self.assertEqual(float(documented[name]), float(expected))
+
+    def test_stale_groq_comment_is_removed(self):
+        text = (config.ROOT_DIR / ".env.example").read_text(encoding="utf-8")
+        self.assertNotIn("An oversized request is rejected outright", text)
 
 
 if __name__ == "__main__":

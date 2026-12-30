@@ -12,6 +12,8 @@ import argparse
 
 from src import (
     agent,
+    approval,
+    checkpoints,
     config,
     context_view,
     memory,
@@ -20,6 +22,7 @@ from src import (
     prompt_input,
     providers,
     repo_context,
+    sandbox,
     session,
     usage,
 )
@@ -48,6 +51,8 @@ HELP = """Commands:
   /new              save this chat and start fresh
   /clear            discard this chat and its saved copy
   /history          list saved chats; /history [open|resume|delete] ID-or-number
+  /undo             revert the latest checkpoint's agent file edits
+  /undo list        list checkpoints (alias /checkpoints); /undo --force overrides hash checks
   /compact [target_tokens]  shorten older tool exchanges toward a token target
   /help             show this help
   exit              quit (history is saved unless --no-session was given)"""
@@ -383,6 +388,7 @@ def main():
     print(f"Provider: {endpoint.label} ({endpoint.name}) | {providers.redact_url(endpoint.base_url)}")
     print(f"Auth: {key_source} | model: {active_model}")
     print(f"Budget: {_budget_line(provider)} | history: {history}")
+    print(f"Execution: {sandbox.sandbox_label()}")
     print("Type /help for commands, or 'exit' / 'quit' to close.")
     print("==================================================\n")
 
@@ -390,6 +396,7 @@ def main():
         try:
             user_input = prompt_input.read_input("\nYou: ").strip()
         except (KeyboardInterrupt, EOFError):
+            approval.clear_session_allows()
             print("\nExiting agent harness. Goodbye!")
             break
 
@@ -401,7 +408,10 @@ def main():
         verb = parts[0]
         argument = parts[1] if len(parts) == 2 else ""
         if verb.lower() == "/cd":
-            print(switcher.switch(argument.strip(), messages))
+            switched = switcher.switch(argument.strip(), messages)
+            print(switched)
+            if not switched.startswith(("Workspace switch failed", "Usage:", "Already in")):
+                approval.clear_session_allows()
             continue
         if verb.lower() in ("/mem", "/context"):
             try:
@@ -420,6 +430,7 @@ def main():
             continue
 
         if command in ("exit", "quit"):
+            approval.clear_session_allows()
             print("\nShutting down agent harness. See you later!")
             break
 
@@ -437,12 +448,25 @@ def main():
                         session.fresh()
                     else:
                         clear_session_file()
+                    approval.clear_session_allows()
                     messages.clear()
                     print("[Session] Starting fresh.")
                 else:
                     print(f"Usage: {verb}")
             except (ValueError, OSError) as exc:
                 print(f"[Session] {exc}")
+            continue
+
+        if verb.lower() in ("/undo", "/checkpoints"):
+            try:
+                if verb.lower() == "/checkpoints" or argument.strip().lower() == "list":
+                    print(checkpoints.format_list())
+                elif argument.strip().lower() in ("", "--force"):
+                    print(checkpoints.undo(force=argument.strip().lower() == "--force"))
+                else:
+                    print("Usage: /undo [list|--force]")
+            except (OSError, ValueError) as exc:
+                print(f"[Undo] {exc}")
             continue
 
         if user_input.split(maxsplit=1)[0].lower() == "/compact":
@@ -497,6 +521,7 @@ def main():
 
         print(f"\nAgent:\n{response}")
 
+    approval.clear_session_allows()
     try:
         save_session(messages)
     except OSError as exc:

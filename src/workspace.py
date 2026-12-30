@@ -2,7 +2,7 @@
 
 from pathlib import Path
 
-from src import config, context_view, mcp_client, models, repo_context, session, tokenization
+from src import approval, config, context_view, mcp_client, models, repo_context, session, tokenization
 from src.paths import resolve_paths
 
 
@@ -41,6 +41,7 @@ class WorkspaceSwitcher:
         repo_context.load_rules()
         messages.clear()
         session.fresh()
+        approval.clear_session_allows()
         try:
             result = f"Workspace: {target} — starting fresh; {len(session.records())} saved chats in /history"
         except OSError as exc:

@@ -185,6 +185,8 @@ class CompactionTestCase(unittest.TestCase):
             messages = conversation(6, output_chars=2600)
             newest = copy.deepcopy(messages[-4:])
             with mock.patch.object(config, "AUTO_COMPACT", False), mock.patch.object(
+                main.agent, "build_system_prompt", return_value=SYSTEM
+            ), mock.patch.object(
                 main.agent, "get_tooling", return_value=([], None)
             ), mock.patch.object(main.models, "active", return_value="test"), mock.patch.object(
                 main.models, "request_budget", return_value=request_budget(4000)

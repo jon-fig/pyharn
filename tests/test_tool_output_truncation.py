@@ -9,7 +9,7 @@ import json
 import unittest
 from types import SimpleNamespace
 
-from src.mcp_client import _format_result, _truncate_middle
+from src.mcp_client import TOOL_OUTPUT_MAX_CHARS, _format_result, _truncate_middle
 
 
 class MiddleTruncationTestCase(unittest.TestCase):
@@ -52,7 +52,7 @@ class MiddleTruncationTestCase(unittest.TestCase):
     def test_structured_content_uses_the_same_clear_marker(self):
         result = SimpleNamespace(
             content=[],
-            structured_content={"rows": list(range(5000))},
+            structured_content={"row": "x" * TOOL_OUTPUT_MAX_CHARS},
         )
         text = _format_result(result)
 
