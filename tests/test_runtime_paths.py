@@ -89,8 +89,11 @@ assert not (root / ".agent").exists()
 
     def test_cli_workspace_flags_and_invalid_path(self):
         for flag in ("--workspace", "-C"):
-            with self.subTest(flag=flag), mock.patch.object(sys, "argv", ["pyharn", flag, str(self.repo)]), \
-                 mock.patch("builtins.input", side_effect=EOFError), \
+            # --provider ollama keeps startup independent of a local .env that
+            # selects a remote provider without an API key.
+            with self.subTest(flag=flag), mock.patch.object(
+                sys, "argv", ["pyharn", "--provider", "ollama", flag, str(self.repo)]
+            ), mock.patch("builtins.input", side_effect=EOFError), \
                  mock.patch.object(main, "save_session"), contextlib.redirect_stdout(io.StringIO()) as output:
                 main.main()
             self.assertEqual(config.WORKSPACE_DIR, self.repo)
@@ -101,7 +104,10 @@ assert not (root / ".agent").exists()
 
     def test_cli_validates_state_against_explicit_workspace_not_import_cwd(self):
         result = subprocess.run(
-            [sys.executable, "-B", "-m", "src.main", "-C", str(self.repo), "--no-session"],
+            [
+                sys.executable, "-B", "-m", "src.main",
+                "--provider", "ollama", "-C", str(self.repo), "--no-session",
+            ],
             cwd=self.root,
             env={**os.environ, "PYTHONPATH": str(config.ROOT_DIR)},
             input="", capture_output=True, text=True,
