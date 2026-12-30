@@ -1,10 +1,4 @@
-"""
-Per-provider/model daily usage accounting and the projected request guard.
-
-Providers such as Groq enforce requests per day (RPD) and tokens per day (TPD) on
-top of the per-minute token bucket. Unlike TPM, those cannot be paced away: the
-reset is hours, so the harness counts its own usage and refuses a request it knows
-will be rejected.
+"""Per-provider/model daily usage accounting.
 
 Two kinds of token data are stored separately:
 
@@ -12,14 +6,10 @@ Two kinds of token data are stored separately:
 * **estimated** - the local estimate, used only when the provider returned no
   usable total.
 
-Reported usage is what history is built from. Estimates are never presented as
-exact and never double-count a reported response. Counters live in
-``.agent/usage.json`` keyed by UTC date and ``provider:model``. They are a local
-guard rail, not a billing system.
-
-The guard is *projective*: it adds the request about to be sent (input estimate
-plus reserved output) to today's totals before comparing them with the limit.
-Checking only past totals would let the last request that fits slip over.
+Reported usage is preferred and estimates never double-count a response.
+Counters live in ``<state>/usage.json`` keyed by UTC date and
+``provider:model``. They are local accounting, not a billing or rate-limit
+system; rate limits stay reactive through provider HTTP 429 responses.
 """
 
 from __future__ import annotations
@@ -29,7 +19,7 @@ import os
 import time
 from dataclasses import dataclass
 
-from src import config, models, providers
+from src import config, providers
 from src.usage_report import TokenUsage
 
 
@@ -54,14 +44,9 @@ class UsageTotals:
     def tokens(self) -> int:
         return self.total_tokens + self.estimated_tokens
 
-    @property
-    def billable_tokens(self) -> int:
-        """Tokens counted against a rate limit (cached tokens are excluded)."""
-        return max(self.tokens - self.cached_tokens, 0)
-
 
 def _today() -> str:
-    """Groq resets at midnight UTC; matching that avoids off-by-a-day counters."""
+    """UTC date, matching providers that reset counters at midnight UTC."""
     return time.strftime("%Y-%m-%d", time.gmtime())
 
 
@@ -92,7 +77,7 @@ def _write(entries: dict) -> None:
         )
         os.replace(temporary, config.USAGE_FILE)
     except OSError:
-        # Accounting is best-effort: a read-only .agent/ must not break the turn.
+        # Accounting is best-effort: a read-only state directory must not break a turn.
         pass
 
 
@@ -129,53 +114,6 @@ def totals(model_id: str, provider: str | None = None) -> UsageTotals:
     """Today's usage for one provider/model pair."""
     entry = _read().get(_key(model_id, provider)) or {}
     return _totals_from_entry(entry if isinstance(entry, dict) else {})
-
-
-def used(model_id: str, provider: str | None = None) -> tuple[int, int]:
-    """(requests, tokens) today. Kept for callers that only need the summary."""
-    summary = totals(model_id, provider)
-    return summary.requests, summary.tokens
-
-
-def guard(
-    model_id: str,
-    provider: str | None = None,
-    projected_tokens: int = 0,
-    projected_requests: int = 1,
-) -> str | None:
-    """The reason the next request would exceed a local limit, or ``None``.
-
-    ``projected_tokens`` should include the estimated input *and* the maximum
-    output the request may generate, so the check covers the request being sent
-    rather than only the requests already recorded.
-    """
-    budget = models.request_budget(model_id, provider)
-    limits = budget.rate_limits
-    if not limits.any:
-        return None  # no published limits to enforce
-
-    summary = totals(model_id, provider)
-    future_requests = summary.requests + max(projected_requests, 0)
-    # Cached prompt tokens are excluded from the provider's daily token bucket,
-    # so the guard compares billable (uncached) usage - the same number /model
-    # reports. Counting cached tokens here would refuse requests the provider
-    # would have accepted.
-    future_tokens = summary.billable_tokens + max(projected_tokens, 0)
-
-    if limits.rpd is not None and future_requests > limits.rpd:
-        return (
-            f"the daily request limit for {model_id} would be exceeded "
-            f"({summary.requests:,} used + {max(projected_requests, 0)} projected "
-            f"> {limits.rpd:,}). It resets at midnight UTC."
-        )
-    if limits.tpd is not None and future_tokens > limits.tpd:
-        return (
-            f"the daily token limit for {model_id} would be exceeded "
-            f"({summary.billable_tokens:,} billable used + "
-            f"{max(projected_tokens, 0)} projected > {limits.tpd:,}). "
-            "It resets at midnight UTC."
-        )
-    return None
 
 
 def record(
@@ -235,26 +173,13 @@ def record(
 
 
 def describe(model_id: str, provider: str | None = None) -> str:
-    """One line for /model: how much of today's allowance is gone."""
-    limits = models.request_budget(model_id, provider).rate_limits
+    """One line for /model: today's requests and tokens."""
     summary = totals(model_id, provider)
-
-    if not limits.any:
-        return (
-            f"today: {summary.requests:,} requests "
-            f"({summary.reported_requests:,} reported, "
-            f"{summary.estimated_requests:,} estimated), "
-            f"{summary.tokens:,} tokens "
-            f"({summary.total_tokens:,} reported + "
-            f"{summary.estimated_tokens:,} estimated; no published limits)"
-        )
-
-    parts = []
-    if limits.rpd is not None:
-        parts.append(f"{summary.requests:,}/{limits.rpd:,} requests")
-    if limits.tpd is not None:
-        parts.append(f"{summary.billable_tokens:,}/{limits.tpd:,} tokens")
-    if limits.tpm is not None:
-        parts.append(f"{limits.tpm:,} TPM")
-    detail = " | ".join(parts) if parts else "no daily limits"
-    return f"today: {detail}"
+    return (
+        f"today: {summary.requests:,} requests "
+        f"({summary.reported_requests:,} reported, "
+        f"{summary.estimated_requests:,} estimated), "
+        f"{summary.tokens:,} tokens "
+        f"({summary.total_tokens:,} reported + "
+        f"{summary.estimated_tokens:,} estimated)"
+    )

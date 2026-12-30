@@ -279,12 +279,12 @@ class NoToolsFallbackTestCase(unittest.TestCase):
             max_output_tokens=1_000,
             context_window=20_000,
         )
-        compaction = SimpleNamespace(changed=False, eligible=False, before_tokens=0, threshold_tokens=0)
+        compaction = SimpleNamespace(changed=False, eligible=False, after_tokens=0, before_tokens=0, threshold_tokens=0)
         with mock.patch.object(agent, "maybe_auto_compact", return_value=compaction), mock.patch.object(
             agent,
             "_prepare_payload",
             return_value=([{"role": "user", "content": "hi"}], 10, True, False),
-        ), mock.patch.object(agent.usage, "guard", return_value=""), mock.patch.object(
+        ), mock.patch.object(
             agent.usage, "record"
         ), mock.patch.object(agent.time, "sleep"):
             with self.assertRaises(agent.ToolFallbackError) as ctx:
@@ -319,69 +319,6 @@ class NoToolsFallbackTestCase(unittest.TestCase):
             self.assertTrue(all(message.get("role") != "tool" for message in messages))
             self.assertTrue(all("tool_calls" not in message for message in messages))
             self.assertEqual(agent.run_agent("second prompt", messages, provider="test"), "ok")
-
-
-class TPMPacingTestCase(unittest.TestCase):
-    def setUp(self):
-        agent._RATE.clear()
-        self.addCleanup(agent._RATE.clear)
-
-    def test_tight_window_clamps_output_instead_of_sleeping(self):
-        agent._note_rate_limit(
-            "groq:test",
-            {"x-ratelimit-remaining-tokens": "6000", "x-ratelimit-reset-tokens": "20s"},
-        )
-        with mock.patch.object(agent.time, "sleep") as sleep:
-            reservation = agent._pace_before_request("groq:test", 3000, 4000)
-        self.assertEqual(reservation, 3000)
-        sleep.assert_not_called()
-
-    def test_input_that_cannot_fit_waits_for_reset(self):
-        agent._note_rate_limit(
-            "groq:test",
-            {"x-ratelimit-remaining-tokens": "1000", "x-ratelimit-reset-tokens": "2s"},
-        )
-        with mock.patch.object(agent.time, "sleep") as sleep:
-            reservation = agent._pace_before_request("groq:test", 2000, 500)
-        self.assertEqual(reservation, 500)
-        sleep.assert_called_once()
-        self.assertGreaterEqual(sleep.call_args.args[0], 1.0)
-
-    def test_cached_tokens_reduce_billable_input_for_pacing(self):
-        agent._note_rate_limit(
-            "groq:test",
-            {"x-ratelimit-remaining-tokens": "1500", "x-ratelimit-reset-tokens": "20s"},
-            TokenUsage(input=2000, cached=1000),
-        )
-        with mock.patch.object(agent.time, "sleep") as sleep:
-            reservation = agent._pace_before_request("groq:test", 2000, 500)
-        self.assertEqual(reservation, 500)
-        sleep.assert_not_called()
-        self.assertEqual(agent._rate_state("groq:test")["cached_tokens"], 1000)
-
-    def test_request_window_and_retry_after_headers_are_recorded(self):
-        agent._note_rate_limit(
-            "groq:test",
-            {
-                "x-ratelimit-remaining-requests": "0",
-                "x-ratelimit-reset-requests": "3s",
-                "retry-after": "7",
-            },
-        )
-        state = agent._rate_state("groq:test")
-        self.assertEqual(state["remaining_requests"], 0)
-        self.assertEqual(state["retry_after"], 7.0)
-        with mock.patch.object(agent.time, "sleep") as sleep:
-            agent._pace_before_request("groq:test", 100, 100)
-        sleep.assert_called_once()
-        self.assertGreaterEqual(sleep.call_args.args[0], 7.0)
-
-    def test_headerless_provider_never_sleeps_and_records_cache(self):
-        agent._note_rate_limit("custom:test", None, TokenUsage(cached=42))
-        self.assertEqual(agent._rate_state("custom:test")["cached_tokens"], 42)
-        with mock.patch.object(agent.time, "sleep") as sleep:
-            self.assertEqual(agent._pace_before_request("custom:test", 5000, 4000), 4000)
-        sleep.assert_not_called()
 
 
 class CliDotEnvIsolationTestCase(unittest.TestCase):

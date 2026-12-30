@@ -15,19 +15,15 @@ from src import config
 EXPECTED_INT = {
     "MAX_ITERATIONS": 8,
     "MAX_TOOL_CALLS_PER_TURN": 20,
-    "MAX_OUTPUT_TOKENS": 4000,
-    "MAX_INPUT_TOKENS": 6500,
     "TOOL_OUTPUT_MAX_CHARS": 4000,
     "MEMORY_MAX_CHARS": 1200,
-    "HISTORY_KEEP_EXCHANGES": 2,
-    "AUTO_COMPACT_MIN_TURNS": 2,
-    "OLLAMA_MAX_INPUT_TOKENS": 32000,
 }
 EXPECTED_FLOAT = {
-    "LLM_TIMEOUT": 120.0,
-    "LLM_MAX_RETRIES": 2.0,
-    "AUTO_COMPACT_THRESHOLD": 0.6,
-    "AUTO_COMPACT_TARGET": 0.5,
+    "LLM_TIMEOUT": 60.0,
+    "LLM_MAX_RETRIES": 4.0,
+    "AUTO_COMPACT_THRESHOLD": 0.85,
+    "AUTO_COMPACT_TARGET": 0.65,
+    "MODELS_DEV_TIMEOUT": 8.0,
 }
 
 _TRACKED = (
@@ -35,11 +31,13 @@ _TRACKED = (
     + tuple(EXPECTED_FLOAT)
     + (
         "AUTO_COMPACT",
+        "MAX_OUTPUT_TOKENS",
         "DEBUG_TOKENS",
-        # Legacy fallbacks read by config.py. They can be set in the developer's
-        # shell (this environment had AUTOCOMPACT_AFTER_TURNS=3), so a defaults
-        # test must scrub them as well or it tests the review environment.
-        "AUTOCOMPACT_AFTER_TURNS",
+        "MODELS_DEV_TIMEOUT",
+        "MODELS_DEV_URL",
+        "PYHARN_MODELS_DEV_CACHE",
+        "MODELS_DEV_CACHE_FILE",
+        # A legacy ratio in the shell must not override the default in this test.
         "AUTOCOMPACT_TOKEN_FRACTION",
     )
 )
@@ -77,8 +75,13 @@ class ConfigDefaultsTestCase(unittest.TestCase):
         # A char cap is not a token cap: they are different settings and the
         # tool-output cap is not derived from the generation limit.
         self.assertEqual(config.TOOL_OUTPUT_MAX_CHARS, 4000)
-        self.assertEqual(config.MAX_OUTPUT_TOKENS, 4000)
-        self.assertIsInstance(config.TOOL_OUTPUT_MAX_CHARS, int)
+        self.assertIsNone(config.MAX_OUTPUT_TOKENS)
+
+    def test_auto_and_off_modes(self):
+        for mode, expected in (("auto", True), ("off", False)):
+            with mock.patch.dict(os.environ, {"AUTO_COMPACT": mode}):
+                importlib.reload(config)
+                self.assertEqual(config.AUTO_COMPACT, expected)
 
     def test_environment_values_control_the_settings(self):
         with mock.patch.dict(
@@ -110,7 +113,7 @@ class ConfigDefaultsTestCase(unittest.TestCase):
         text = (config.ROOT_DIR / ".env.example").read_text(encoding="utf-8")
         documented = {}
         for line in text.splitlines():
-            match = re.fullmatch(r"([A-Z0-9_]+)=(\S+)", line.strip())
+            match = re.fullmatch(r"(?:# )?([A-Z0-9_]+)=(\S+)", line.strip())
             if match:
                 documented[match.group(1)] = match.group(2)
         for name, expected in {**EXPECTED_INT, **EXPECTED_FLOAT}.items():

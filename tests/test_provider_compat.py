@@ -119,19 +119,20 @@ class ToolCallExtraContentTestCase(unittest.TestCase):
         messages = [
             {"role": "user", "content": "first"},
             stored,
-            {"role": "tool", "tool_call_id": "call_1", "content": "one"},
+            {"role": "tool", "tool_call_id": "call_1", "content": "one" * 1000},
             {"role": "user", "content": "second"},
             plain,
             {"role": "tool", "tool_call_id": "call_2", "content": "two"},
         ]
 
+        messages.append({"role": "assistant", "content": "Done"})
         payload, _, fits = budget.build_payload("system", messages, [], 100_000)
         self.assertTrue(fits)
         self.assertEqual(
             payload[2]["tool_calls"][0]["extra_content"], self.signature
         )
 
-        compacted = budget.compact_history(messages, keep_exchanges=1)
+        compacted = budget.compact_history("system", messages, [], 1000, target_tokens=1).messages
         self.assertEqual(
             compacted[1]["tool_calls"][0]["extra_content"], self.signature
         )

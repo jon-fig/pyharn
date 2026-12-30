@@ -47,7 +47,8 @@ def list_models(provider: str | None = None) -> list[str]:
     """Asks the provider for its catalogue over GET /models.
 
     This is the same OpenAI-compatible endpoint every preset exposes, so model
-    discovery works for any provider without a bundled table. Providers differ
+    discovery works for any provider without a local
+  catalog. Providers differ
     in what they advertise (some list models the key cannot actually call), so
     the list is informational; /model <id> remains the source of truth.
     """

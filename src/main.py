@@ -15,6 +15,7 @@ from src import (
     config,
     context_view,
     memory,
+    model_catalog,
     models,
     prompt_input,
     providers,
@@ -37,20 +38,43 @@ HELP = """Commands:
   /cd PATH          switch workspace and start fresh
   /mem              show notes; /mem add TEXT or /mem clear
   /context          token breakdown; /context save [PATH] exports last request
-  /model            show the active model, provider and bundled options
+  /models           show catalog limits, capabilities, cost and cache status
+  /models refresh   refresh the models.dev catalog cache
+  /model            show the active model, provider and today's usage
   /model list       ask the provider for its catalogue (GET /models)
-  /model <id|#>     switch model (id, alias, or a number from /model list)
+  /model <id|#>     switch model (id or a number from /model list)
   /provider         show the active provider and the other configured ones
   /provider <name>  switch provider for this session
   /new              save this chat and start fresh
   /clear            discard this chat and its saved copy
   /history          list saved chats; /history [open|resume|delete] ID-or-number
-  /compact          collapse older tool exchanges now, keeping the latest ones verbatim
+  /compact [target_tokens]  shorten older tool exchanges toward a token target
   /help             show this help
   exit              quit (history is saved unless --no-session was given)"""
 
 # Model ids fetched during this session, used to resolve "/model 7".
 _MODEL_CACHE: dict[str, list[str]] = {}
+
+
+def _compact_command(messages, provider, arguments):
+    if arguments:
+        try:
+            target = int(arguments[0])
+        except ValueError:
+            target = 0
+        if len(arguments) != 1 or target <= 0:
+            return "Usage: /compact [positive integer target_tokens]"
+    else:
+        target = None
+    model = models.active(provider)
+    result = compact_history(agent.build_system_prompt(), messages, agent.get_tooling()[0],
+                             models.request_budget(model, provider), model_id=model,
+                             provider=provider, target_tokens=target)
+    if result.changed:
+        messages[:] = result.messages
+        save_session(messages)
+    return (f"[Session] ~{result.before_tokens} -> ~{result.after_tokens} tokens, "
+            f"saved ~{result.reduction}. {result.reason}.")
 
 
 def _describe(messages: list, provider: str) -> str:
@@ -66,6 +90,98 @@ def _budget_line(provider: str) -> str:
     model_id = models.active(provider)
     budget = models.request_budget(model_id, provider)
     return budget.describe()
+
+
+def _format_age(seconds: float | None) -> str:
+    if seconds is None:
+        return "unknown"
+    if seconds < 60:
+        return f"{int(seconds)}s"
+    if seconds < 3600:
+        return f"{seconds / 60:.1f}m"
+    if seconds < 86400:
+        return f"{seconds / 3600:.1f}h"
+    return f"{seconds / 86400:.1f}d"
+
+
+def _metadata_lines(metadata: model_catalog.ModelMetadata | None) -> list[str]:
+    if metadata is None:
+        return ["        capabilities: unknown (model not found in models.dev catalog)"]
+    flags = []
+    for label, value in (
+        ("reasoning", metadata.reasoning),
+        ("tools", metadata.tool_call),
+        ("vision", metadata.attachment),
+        ("structured", metadata.structured_output),
+    ):
+        if value is not None:
+            flags.append(f"{label}={'yes' if value else 'no'}")
+    lines = []
+    if flags:
+        lines.append("        capabilities: " + ", ".join(flags))
+    if metadata.modalities_input or metadata.modalities_output:
+        lines.append(
+            "        modalities: in="
+            + (",".join(metadata.modalities_input) or "unknown")
+            + "; out="
+            + (",".join(metadata.modalities_output) or "unknown")
+        )
+    costs = []
+    if metadata.cost_input is not None:
+        costs.append(f"${metadata.cost_input:g}/M input")
+    if metadata.cost_output is not None:
+        costs.append(f"${metadata.cost_output:g}/M output")
+    if metadata.cost_cache_read is not None:
+        costs.append(f"cache read ${metadata.cost_cache_read:g}/M")
+    if costs:
+        lines.append("        cost: " + ", ".join(costs))
+    return lines
+
+
+def _handle_models(argument: str, provider: str) -> None:
+    """`/models` reports catalog metadata; `/models refresh` updates the cache."""
+    provider = providers.normalize(provider)
+    action = argument.strip().lower()
+    if action and action != "refresh":
+        print("Usage: /models [refresh]")
+        return
+    if action == "refresh":
+        catalog = model_catalog.refresh_catalog()
+        if catalog.warning:
+            if catalog.status == "stale":
+                print(
+                    f"[Models] Refresh failed; using stale cache "
+                    f"({_format_age(catalog.age_seconds)} old) at {catalog.path}."
+                )
+            else:
+                print("[Models] Refresh failed; no cache available. Model limits are unknown.")
+            return
+        print(
+            f"[Models] Refreshed models.dev cache: {catalog.provider_count} providers "
+            f"at {catalog.path}."
+        )
+        return
+
+    catalog = model_catalog.load_catalog()
+    if catalog.warning:
+        model_catalog.emit_warning(catalog)
+    model_id = models.active(provider)
+    metadata = model_catalog.model_metadata(model_id, provider, catalog=catalog)
+    budget = models.request_budget(model_id, provider)
+    output = models.resolved_output_limit(model_id, provider, metadata=metadata)
+    print(f"[Models] Active -> {provider} | {model_id}")
+    context_text = f"{budget.context_window:,}" if budget.context_window else "unknown"
+    output_text = f"{output:,}" if output else "unknown"
+    print(f"         context: {context_text} | output: {output_text}")
+    for line in _metadata_lines(metadata):
+        print(line)
+    if catalog.age_seconds is None:
+        cache = f"{catalog.status} (no cache at {catalog.path})"
+    else:
+        cache = f"{catalog.status} ({_format_age(catalog.age_seconds)} old) at {catalog.path}"
+    print(f"         cache: {cache}")
+    if budget.context_window is None and metadata is None:
+        print("         note: proactive auto-compaction is disabled for unknown models; context errors compact once and retry once.")
 
 
 def _fetch_models(provider: str) -> list[str]:
@@ -108,7 +224,7 @@ def _handle_model(argument: str, provider: str) -> None:
     if not argument:
         print(models.describe_active(provider))
         print(f"        {usage.describe(models.active(provider), provider)}")
-        print(models.table(provider))
+        print("        Use /models for catalog metadata; /model list asks the provider's GET /models endpoint.")
         cached = _MODEL_CACHE.get(provider)
         if cached:
             print(f"        last fetched list: {len(cached)} models (use /model <number>)")
@@ -131,19 +247,10 @@ def _handle_model(argument: str, provider: str) -> None:
 
     endpoint = providers.resolve(provider)
     budget = models.request_budget(model_id, provider)
-    if models.spec_for(model_id, provider) is None:
-        print(
-            f"[Model] Active -> {model_id} on {endpoint.label} "
-            f"({budget.describe()})."
-        )
-        print(f"        {usage.describe(model_id, provider)}")
-        return
-
     print(
-        f"[Model] Active -> {model_id} | {budget.describe()}"
+        f"[Model] Active -> {model_id} on {endpoint.label} | {budget.describe()}"
     )
     print(f"        {usage.describe(model_id, provider)}")
-    print("        Pacing state is per provider/model, so switching does not inherit a used window.")
 
 
 def _handle_provider(argument: str, provider: str) -> str:
@@ -338,18 +445,15 @@ def main():
                 print(f"[Session] {exc}")
             continue
 
-        if command == "/compact":
-            before = _describe(messages, provider)
-            messages[:] = compact_history(messages)
-            save_session(messages)
-            print(f"[Session] Compacted ({before} -> {_describe(messages, provider)}).")
+        if user_input.split(maxsplit=1)[0].lower() == "/compact":
+            print(_compact_command(messages, provider, user_input.split()[1:]))
             continue
 
-        if (
-            command in ("/model", "/models")
-            or command.startswith("/model ")
-            or command.startswith("/models ")
-        ):
+        if verb.lower() == "/models":
+            _handle_models(argument, provider)
+            continue
+
+        if command == "/model" or command.startswith("/model "):
             parts = user_input.split(maxsplit=1)
             _handle_model(parts[1].strip() if len(parts) > 1 else "", provider)
             continue

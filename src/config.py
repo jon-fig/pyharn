@@ -46,18 +46,15 @@ def validate_config() -> None:
         ("MCP_STARTUP_TIMEOUT", MCP_STARTUP_TIMEOUT, 0.1),
         ("LLM_TIMEOUT", LLM_TIMEOUT, 0.1),
         ("MODEL_DISCOVERY_TIMEOUT", MODEL_DISCOVERY_TIMEOUT, 0.1),
+        ("MODELS_DEV_TIMEOUT", MODELS_DEV_TIMEOUT, 0.1),
         ("MAX_ITERATIONS", MAX_ITERATIONS, 1),
         ("MAX_TOOL_CALLS_PER_TURN", MAX_TOOL_CALLS_PER_TURN, 1),
-        ("MAX_INPUT_TOKENS", MAX_INPUT_TOKENS, 1),
         ("MAX_OUTPUT_TOKENS", MAX_OUTPUT_TOKENS, 1),
         ("LLM_MAX_RETRIES", LLM_MAX_RETRIES, 0),
         ("TOOL_OUTPUT_MAX_CHARS", TOOL_OUTPUT_MAX_CHARS, 1),
         ("MEMORY_MAX_CHARS", MEMORY_MAX_CHARS, 1),
-        ("HISTORY_KEEP_EXCHANGES", HISTORY_KEEP_EXCHANGES, 0),
-        ("AUTO_COMPACT_MIN_TURNS", AUTO_COMPACT_MIN_TURNS, 1),
-        ("OLLAMA_MAX_INPUT_TOKENS", OLLAMA_MAX_INPUT_TOKENS, 1),
     ):
-        if value < minimum:
+        if value is not None and value < minimum:
             errors.append(f"{name} must be at least {minimum}")
     for name, value in (("AUTO_COMPACT_THRESHOLD", AUTO_COMPACT_THRESHOLD), ("AUTO_COMPACT_TARGET", AUTO_COMPACT_TARGET)):
         if not math.isfinite(value) or value < 0:
@@ -68,6 +65,16 @@ def validate_config() -> None:
 # Project root directories
 ROOT_DIR = Path(__file__).resolve().parent.parent
 ENV_FILE = ROOT_DIR / ".env"
+
+
+def _models_dev_cache_path() -> Path:
+    """Workspace-independent location for the shared models.dev catalog cache."""
+    override = os.getenv("PYHARN_MODELS_DEV_CACHE") or os.getenv("MODELS_DEV_CACHE_FILE")
+    if override and override.strip():
+        return Path(override.strip()).expanduser()
+    xdg = os.getenv("XDG_DATA_HOME")
+    base = Path(xdg).expanduser() if xdg and xdg.strip() else Path.home() / ".local" / "share"
+    return base / "pyharn" / "models-dev-cache.json"
 
 
 def _load_env(path: Path) -> None:
@@ -87,6 +94,11 @@ def _load_env(path: Path) -> None:
 
 
 _load_env(ENV_FILE)
+MODELS_DEV_URL = os.getenv("MODELS_DEV_URL", "https://models.dev/api.json").strip() or "https://models.dev/api.json"
+MODELS_DEV_CACHE_FILE = _models_dev_cache_path()
+MODELS_DEV_TIMEOUT = _number("MODELS_DEV_TIMEOUT", 8.0, float)
+
+
 def _set_paths(paths):
     global WORKSPACE_DIR, STATE_DIR, MEMORY_FILE, SESSION_FILE
     global MEMORY_BACKUP, USAGE_FILE, MODEL_STATE_FILE, CALIBRATION_FILE
@@ -239,10 +251,6 @@ MCP_INSTALL_APPROVAL = os.getenv("MCP_INSTALL_APPROVAL", "ask").strip().lower() 
 # /provider and /model commands change the connection, not these limits).
 
 # ------------------------------------------------------- Token budget / LLM
-# Groq's free tier for openai/gpt-oss-120b is ~8K tokens per rolling minute,
-# counting input AND output. A request whose input does not fit is rejected with
-# 413; a drained window throttles the rest with 429. These caps exist so a whole
-# coding turn stays inside one bucket.
 MAX_ITERATIONS = _number("MAX_ITERATIONS", 8, int)
 # MAX_ITERATIONS bounds model calls; one response can request many tool calls, so
 # executions get their own per-turn ceiling.
@@ -256,31 +264,21 @@ DEDUPE_TOOL_CALLS = os.getenv("DEDUPE_TOOL_CALLS", "0").strip().lower() in (
     "yes",
     "on",
 )
-# The generation limit asked of the model. It is a *token* request and is clamped
-# per model/provider by src/models.py (context window, TPM bucket), so a generic
-# 4000 never overrides a lower model-specific maximum.
-MAX_OUTPUT_TOKENS = _number("MAX_OUTPUT_TOKENS", 4000, int)
-MAX_INPUT_TOKENS = _number("MAX_INPUT_TOKENS", 6500, int)
-LLM_TIMEOUT = _number("LLM_TIMEOUT", 120.0, float)
-LLM_MAX_RETRIES = _number("LLM_MAX_RETRIES", 2, int)
+# Only explicit generation limits are sent to the provider.
+MAX_OUTPUT_TOKENS = _number("MAX_OUTPUT_TOKENS", None, int)
+LLM_TIMEOUT = _number("LLM_TIMEOUT", 60.0, float)
+LLM_MAX_RETRIES = _number("LLM_MAX_RETRIES", 4, int)
 # GET /models is a control-plane call, not a completion: a slow or blocked
 # discovery endpoint should not hold up the REPL for the completion timeout.
 MODEL_DISCOVERY_TIMEOUT = _number("MODEL_DISCOVERY_TIMEOUT", 20.0, float)
 
-# Enforced before a request is built: one tool result, the on-demand memory
-# cap, and how many recent tool exchanges are replayed verbatim. TOOL_OUTPUT_MAX_CHARS is a
+# Enforced before a request is built: one tool result and the on-demand memory cap. TOOL_OUTPUT_MAX_CHARS is a
 # *character* cap applied where tool output enters history; it is not a token
 # limit and does not have to equal MAX_OUTPUT_TOKENS.
 TOOL_OUTPUT_MAX_CHARS = _number("TOOL_OUTPUT_MAX_CHARS", 4000, int)
 MEMORY_MAX_CHARS = _number("MEMORY_MAX_CHARS", 1200, int)
-HISTORY_KEEP_EXCHANGES = _number("HISTORY_KEEP_EXCHANGES", 2, int)
-# Auto-compaction is evaluated by the agent against the complete request (system
-# prompt + tool schemas + history), not just the history text. It is eligible only
-# from AUTO_COMPACT_MIN_TURNS user turns onward; it fires when the measured
-# request exceeds AUTO_COMPACT_THRESHOLD and collapses older tool exchanges until
-# it reaches AUTO_COMPACT_TARGET. A value <= 1 is a fraction of the input budget;
-# a larger value is an absolute token count. The old AUTOCOMPACT_* spellings are
-# still accepted as fallbacks.
+
+
 def _env_flag(name: str, default: bool) -> bool:
     raw = os.getenv(name)
     if raw is None or not raw.strip():
@@ -289,25 +287,13 @@ def _env_flag(name: str, default: bool) -> bool:
 
 
 AUTO_COMPACT = _env_flag("AUTO_COMPACT", True)
-if os.getenv("AUTO_COMPACT_MIN_TURNS"):
-    AUTO_COMPACT_MIN_TURNS = _number("AUTO_COMPACT_MIN_TURNS", 2, int)
-else:
-    AUTO_COMPACT_MIN_TURNS = _number("AUTOCOMPACT_AFTER_TURNS", 2, int)
 if os.getenv("AUTO_COMPACT_THRESHOLD"):
-    AUTO_COMPACT_THRESHOLD = _number("AUTO_COMPACT_THRESHOLD", 0.6, float)
+    AUTO_COMPACT_THRESHOLD = _number("AUTO_COMPACT_THRESHOLD", 0.85, float)
 else:
-    AUTO_COMPACT_THRESHOLD = _number("AUTOCOMPACT_TOKEN_FRACTION", 0.6, float)
-AUTO_COMPACT_TARGET = _number("AUTO_COMPACT_TARGET", 0.5, float)
+    AUTO_COMPACT_THRESHOLD = _number("AUTOCOMPACT_TOKEN_FRACTION", 0.85, float)
+AUTO_COMPACT_TARGET = _number("AUTO_COMPACT_TARGET", 0.65, float)
 # The chars/4 fallback self-calibrates from provider-reported prompt tokens so a
 # model with an exotic tokenizer does not silently undercount the request. The
 # learned ratios live in .agent/tokenizer.json; set this to 0 to keep it fixed.
 TOKENIZER_CALIBRATION = _env_flag("TOKENIZER_CALIBRATION", True)
-# Backwards-compatible names for any external reader; the new code uses the four
-# settings above. Do not introduce new references to these.
-AUTOCOMPACT_AFTER_TURNS = AUTO_COMPACT_MIN_TURNS
-AUTOCOMPACT_TOKEN_FRACTION = AUTO_COMPACT_THRESHOLD
 DEBUG_TOKENS = os.getenv("DEBUG_TOKENS", "0") == "1"
-
-# Ollama has no tokens-per-minute ceiling, only a context window, so local runs
-# use a much larger budget (qwen2.5-coder is commonly served with 32K context).
-OLLAMA_MAX_INPUT_TOKENS = _number("OLLAMA_MAX_INPUT_TOKENS", 32000, int)
