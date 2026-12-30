@@ -83,7 +83,7 @@ class BridgeLifecycleTestCase(unittest.TestCase):
         ), mock.patch.object(
             mcp_client, "MCP_SERVER_COMMAND", "mcp-server"
         ), mock.patch.object(
-            mcp_client, "MCP_SERVER_ARGS", ["--dir", "ws"]
+            mcp_client.config, "MCP_SERVER_ARGS", ["--dir", "ws"]
         ), mock.patch.object(
             config, "MCP_SANDBOX_COMMAND", "sandbox"
         ), mock.patch.object(

@@ -1,5 +1,5 @@
 [project]
-name = "agent-harness"
+name = "pyharn"
 version = "0.1.0"
 description = "A local OpenAI-compatible LLM agent harness with MCP tools"
 requires-python = ">=3.12"
@@ -11,13 +11,14 @@ dependencies = [
     "mcp-python-interpreter==1.2.3",
     # The upstream interpreter's package listing tool invokes `python -m pip list`.
     "pip==26.3",
+    "prompt-toolkit>=3.0.53,<4",
 ]
 
 [project.optional-dependencies]
 data = ["pandas", "numpy"]
 
 [project.scripts]
-agent-harness = "src.main:main"
+pyharn = "src.main:main"
 
 [build-system]
 requires = ["setuptools>=68"]

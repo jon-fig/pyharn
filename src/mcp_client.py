@@ -37,11 +37,9 @@ from mcp.client.stdio import get_default_environment, stdio_client
 from src import config
 from src.config import (
     MCP_CALL_TIMEOUT,
-    MCP_SERVER_ARGS,
     MCP_SERVER_COMMAND,
     MCP_STARTUP_TIMEOUT,
     TOOL_OUTPUT_MAX_CHARS,
-    WORKSPACE_DIR,
 )
 
 logger = logging.getLogger(__name__)
@@ -409,6 +407,13 @@ _bridge: MCPToolBridge | None = None
 _bridge_lock = threading.Lock()
 
 
+def restart_bridge():
+    with _bridge_lock:
+        if _bridge is not None:
+            _bridge.close()
+    return get_bridge()
+
+
 def get_bridge() -> MCPToolBridge:
     """Returns the process-wide MCP bridge, starting the server on first use."""
     global _bridge
@@ -425,7 +430,7 @@ def get_bridge() -> MCPToolBridge:
             # Starting the server from a global interpreter would put the client
             # and the code-execution environment in different site-packages.
             config.require_supported_interpreter()
-            command, args = _wrap_sandbox(MCP_SERVER_COMMAND, MCP_SERVER_ARGS)
+            command, args = _wrap_sandbox(MCP_SERVER_COMMAND, config.MCP_SERVER_ARGS)
             bridge = MCPToolBridge(
                 command=command,
                 args=args,
@@ -433,7 +438,7 @@ def get_bridge() -> MCPToolBridge:
                 # runs in-process there, and run_python_file already executes with
                 # cwd=workspace. Starting the child in the repo root instead made a
                 # bare "data.csv" resolve differently in the two tools.
-                cwd=str(WORKSPACE_DIR),
+                cwd=str(config.WORKSPACE_DIR),
                 call_timeout=MCP_CALL_TIMEOUT,
                 startup_timeout=MCP_STARTUP_TIMEOUT,
             )
@@ -453,6 +458,7 @@ def _main() -> None:
         help="call one tool, e.g. --call read_file '{\"file_path\": \"notes.txt\"}'",
     )
     args = parser.parse_args()
+    config.initialize_runtime()
 
     logging.basicConfig(level=logging.INFO, format="[%(levelname)s] %(message)s")
     bridge = get_bridge()

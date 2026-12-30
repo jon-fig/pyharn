@@ -7,45 +7,35 @@ that growth in check at the four points that matter:
 
 * the tool surface - a filtered, compressed presentation of the server's schemas
   (Stages 1-2);
-* the system prompt - short, with persistent memory loaded once per turn and
-  placed after the static block (Stages 3 and 6);
+* the system prompt - short, with workspace rules after the static block;
 * tool output - capped at the MCP bridge (Stage 4, see src/mcp_client.py);
 * history - old tool exchanges collapsed (Stage 5, see src/budget.py);
-* the request itself - bounded output, pacing against the provider's own
-  rate-limit headers, retries that respect 413/429, and a pre-flight refusal
+* the request itself - explicit output overrides, reactive retries for overload and context overflow, and a pre-flight refusal
   instead of an oversized request (Stage 7).
 """
 
 import json
+import math
 import random
 import re
 import time
 import types
 import uuid
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 
-from src import config, environment, models, providers, tokenization, usage
+from openai import APIConnectionError
+
+from src import config, context_view, environment, models, native_tools, providers, repo_context, tokenization, usage
 from src.budget import build_payload, compact_history, maybe_auto_compact
-from src.config import LLM_MAX_RETRIES, MEMORY_MAX_CHARS
+from src.config import LLM_MAX_RETRIES
 from src.llm_client import get_llm_client
-from src.memory import backup_current, load_memory, save_memory
+from src.memory import save_memory
 from src.usage_report import TokenUsage
 
-# Harness state (memory) is not a file/exec operation, so it stays in-process even
-# though every filesystem and Python tool is served over MCP.
+# Harness state is not a file/exec operation, so it stays in-process. The old
+# save_memory alias remains callable without being advertised beside memory_save.
 HARNESS_TOOL_SCHEMAS = [
-    {
-        "type": "function",
-        "function": {
-            "name": "save_memory",
-            "description": "Save a short note, preference or insight to persistent memory.",
-            "parameters": {
-                "type": "object",
-                "properties": {"memory": {"type": "string"}},
-                "required": ["memory"],
-            },
-        },
-    },
     {
         "type": "function",
         "function": {
@@ -68,17 +58,18 @@ HARNESS_TOOL_MAP = {
 # that one environment serves the whole agent, but dispatch() intercepts it: the
 # harness asks the user before anything is installed. Deliberately hidden:
 # list_sessions and the unused input helpers of the server.
+# Legacy MCP filesystem tools are superseded by native tools. In particular
+# list_directory crawls .venv/ and explodes the token budget; read_file and
+# write_file have native ignore-aware/contained equivalents with the same names.
+LEGACY_MCP_DUPLICATES = {"read_file", "write_file", "list_directory"}
 KEEP_TOOLS = {
-    "read_file",
-    "write_file",
-    "list_directory",
     "run_python_code",
     "run_python_file",
     "clear_session",
     "list_installed_packages",
     "list_python_environments",
     "install_package",
-}
+} - LEGACY_MCP_DUPLICATES
 
 # Stage 2: presentation-only short descriptions. The server remains the source of
 # truth for names, types and required arguments; this map only replaces prose that
@@ -88,7 +79,6 @@ KEEP_TOOLS = {
 SHORT_DESCRIPTIONS = {
     "read_file": "Read a text file (never a CSV); paths are workspace-relative.",
     "write_file": "Write a workspace file; overwrite to replace.",
-    "list_directory": "List a workspace directory (empty means the workspace root).",
     "run_python_code": "Run inline Python in the agent venv; relative paths start at the workspace.",
     "run_python_file": "Run a .py file from the workspace with the agent venv interpreter.",
     "clear_session": "Reset the Python session and its variables.",
@@ -99,11 +89,11 @@ SHORT_DESCRIPTIONS = {
 MAX_DESCRIPTION_CHARS = 90
 
 # Stage 3: role, sandbox scope, and the two rules that prevent token blowups.
-SYSTEM_PROMPT = """You are an autonomous coding and data-science agent working in a sandboxed workspace served by MCP tools.
-Tool paths are relative to the workspace root; run_python_code and run_python_file run in the same virtualenv, and Python code starts in the workspace directory.
-Use read_file / list_directory for text files; use run_python_code or run_python_file for anything involving datasets.
-Never read_file a CSV or other dataset: inspect it with pandas and print only what you need.
-After write_file, do not read the file back to verify; run it instead.
+SYSTEM_PROMPT = """You are a coding agent. Paths are relative to the active workspace; Python executes with host privileges in trusted/local mode.
+Follow the supplied AGENTS.md project rules. Read nested AGENTS.md on demand when working in subdirectories.
+Locate code with glob/grep, read targeted line ranges with read_file, edit minimally with apply_patch, and review with git_diff/git_status. Reserve write_file for new files.
+When the user names a file or folder, inspect that path directly with read_file or glob scoped to it; if a named file is missing from default glob results, try read_file or glob with include_ignored=True.
+Use memory_read/memory_save only when requested or genuinely relevant, not every turn.
 If an import fails, call python_environment_info or list_installed_packages before retrying; install_package asks the user first, so say why the package is needed.
 Issue independent tool calls together in one response.
 Reply with a short summary of what you did and what is left."""
@@ -164,21 +154,7 @@ class AgentError(RuntimeError):
     """The turn did not finish; the CLI reports this instead of printing an answer."""
 
 
-# --- Rate-limit awareness ----------------------------------------------------
-# Groq reports the remaining tokens of the rolling window on every response. Using
-# them turns "the model stops around 8K" from a guess into a number we can act on.
 _DURATION = re.compile(r"(?:(\d+)m)?([\d.]+)s")
-# Windows are per provider *and* per model, so pacing state is keyed by both:
-# switching model or /provider must not inherit another endpoint's budget.
-_RATE: dict[str, dict] = {}
-
-
-def _rate_key(provider: str, model_name: str) -> str:
-    return f"{provider}:{model_name}"
-
-
-def _rate_state(model_key: str) -> dict:
-    return _RATE.setdefault(model_key, {"remaining": None, "reset_at": 0.0})
 
 
 def _seconds_from_header(value) -> float:
@@ -192,45 +168,6 @@ def _seconds_from_header(value) -> float:
         return float(str(value).strip().rstrip("s"))
     except ValueError:
         return 0.0
-
-
-def _note_rate_limit(model_key: str, headers) -> None:
-    """Remembers how much of this model's per-minute token bucket is left."""
-    if headers is None:
-        return
-    try:
-        raw_remaining = headers.get("x-ratelimit-remaining-tokens")
-    except AttributeError:
-        return
-    if raw_remaining is None:
-        return
-    state = _rate_state(model_key)
-    try:
-        state["remaining"] = int(float(raw_remaining))
-    except (TypeError, ValueError):
-        return
-    reset = _seconds_from_header(headers.get("x-ratelimit-reset-tokens"))
-    if reset:
-        state["reset_at"] = time.monotonic() + reset
-
-
-def _pace_before_request(model_key: str, approx_input: int, max_output: int) -> None:
-    """Waits out the window instead of provoking a 429 the retry loop must absorb."""
-    state = _rate_state(model_key)
-    remaining = state["remaining"]
-    if remaining is None:
-        return
-    needed = approx_input + max_output
-    if remaining >= needed:
-        return
-
-    wait = min(max(state["reset_at"] - time.monotonic(), 1.0), 60.0)
-    print(
-        f"[Agent] Token window has {remaining} left, next request needs ~{needed}; "
-        f"pausing {wait:.0f}s."
-    )
-    time.sleep(wait)
-    state["remaining"] = None
 
 
 def _present_schema(schema: dict) -> dict:
@@ -268,12 +205,17 @@ def get_tooling():
     # Imported lazily so importing this module never pays the server startup cost.
     from src.mcp_client import get_bridge
 
-    bridge = get_bridge()
+    try:
+        server_schemas = get_bridge().openai_schemas()
+    except (RuntimeError, OSError) as exc:
+        print(f"[Tools] MCP unavailable; using native tools: {exc}")
+        server_schemas = []
     schemas = [
         _present_schema(schema)
-        for schema in bridge.openai_schemas()
-        if schema["function"]["name"] in KEEP_TOOLS
-    ] + HARNESS_TOOL_SCHEMAS
+        for schema in server_schemas
+        if schema["function"]["name"] in KEEP_TOOLS - native_tools.HANDLERS.keys()
+        and schema["function"]["name"] not in LEGACY_MCP_DUPLICATES
+    ] + HARNESS_TOOL_SCHEMAS + native_tools.SCHEMAS
     parameters_by_name = {
         schema["function"]["name"]: schema["function"].get("parameters") or {}
         for schema in schemas
@@ -282,11 +224,14 @@ def get_tooling():
     def dispatch(name, arguments):
         # Enforce the filter on the call path too: hiding a tool from the schema
         # does not stop a hallucinated call from reaching the server.
-        if name not in KEEP_TOOLS and name not in HARNESS_TOOL_MAP:
+        if name not in parameters_by_name and name not in HARNESS_TOOL_MAP:
             return f"Error: tool '{name}' is not enabled in this harness."
 
-        arguments = arguments if isinstance(arguments, dict) else {}
-        _strip_sandbox_prefix(arguments)
+        arguments = dict(arguments) if isinstance(arguments, dict) else {}
+        # Backward-compatible alias for direct callers: the advertised schema
+        # only names `path`, but legacy `file_path` calls are accepted here.
+        if name in ("read_file", "write_file") and "path" not in arguments and "file_path" in arguments:
+            arguments["path"] = arguments.pop("file_path")
         problem = _validate_arguments(name, parameters_by_name.get(name), arguments)
         if problem:
             return problem
@@ -295,23 +240,25 @@ def get_tooling():
         if path_problem:
             return path_problem
 
-        # memory.md is inside the workspace, so the agent's own write_file can
-        # replace everything it has saved. Keep the previous copy first.
-        if name == "write_file" and _touches_memory(arguments):
-            if backup_current():
-                print("[Agent Info] Backed up memory.md to .agent/memory.bak before overwriting.")
-
         if name == "install_package":
             # Never a pass-through: validation, the global-interpreter refusal, the
             # user's approval and the post-install import check all happen inside.
             # The model asking in prose does not install anything.
             return environment.install_package(arguments)
         if name in HARNESS_TOOL_MAP:
-            return HARNESS_TOOL_MAP[name](**arguments)
+            try:
+                return HARNESS_TOOL_MAP[name](**arguments)
+            except (TypeError, ValueError, OSError, RuntimeError) as exc:
+                return f"Error: {name}: {exc}"
 
         missing = _missing_path_error(name, arguments)
         if missing:
             return missing
+        if name in native_tools.HANDLERS:
+            try:
+                return native_tools.HANDLERS[name](**arguments)
+            except (ValueError, OSError, TypeError, RuntimeError, re.error, TimeoutError) as exc:
+                return f"Error: {name}: {exc}"
         # Resolved per call so a bridge that died mid-turn is replaced instead of
         # failing every later tool call in the turn.
         return get_bridge().call(name, arguments)
@@ -329,49 +276,30 @@ _JSON_TYPES = {
 }
 
 
-def _strip_sandbox_prefix(arguments: dict) -> None:
-    """Drops a redundant leading 'workspace/' from path arguments.
-
-    The MCP server is started with --dir pointing at the workspace, so a path is
-    already relative to it. Models see the word "workspace" in the system prompt
-    and call write_file("workspace/notes.md"), which the server resolves under its
-    own root and lands in workspace/workspace/notes.md. The prefix is meaningless
-    to the server, so removing it keeps every file in the workspace the user sees.
-    """
-    for key in ("file_path", "directory_path"):
-        value = arguments.get(key)
-        if not isinstance(value, str):
-            continue
-        text = value.replace("\\", "/")
-        while text.startswith("./"):
-            text = text[2:]
-        if text == "workspace" or text.startswith("workspace/"):
-            arguments[key] = text[len("workspace"):].lstrip("/")
-
-
-def _touches_memory(arguments: dict) -> bool:
-    """True when a filesystem tool targets the memory file by any usual key."""
-    for key in ("file_path", "path", "filename", "name"):
-        value = arguments.get(key)
-        if isinstance(value, str):
-            normalized = value.replace("\\", "/").rstrip("/")
-            if normalized.split("/")[-1] == config.MEMORY_FILE.name:
-                return True
-    return False
-
-
 # Tools whose path argument must already exist. write_file is absent on purpose:
 # it creates the file, so a missing path is the normal case.
 _PATH_ARGUMENTS = {
-    "read_file": "file_path",
+    "read_file": "path",
     "run_python_file": "file_path",
     "list_directory": "directory_path",
 }
 
 _WORKSPACE_PATH_ARGUMENTS = {
     **_PATH_ARGUMENTS,
-    "write_file": "file_path",
+    "write_file": "path",
 }
+
+_PATH_ALIASES = {
+    "read_file": ("path", "file_path"),
+    "write_file": ("path", "file_path"),
+}
+
+
+def _path_argument(name: str, arguments: dict):
+    for key in _PATH_ALIASES.get(name, (_WORKSPACE_PATH_ARGUMENTS.get(name),)):
+        if key and arguments.get(key) is not None:
+            return arguments.get(key)
+    return None
 
 
 def _workspace_path_error(name: str, arguments: dict) -> str | None:
@@ -382,7 +310,7 @@ def _workspace_path_error(name: str, arguments: dict) -> str | None:
     confined by this check and still has the host user's filesystem permissions.
     """
     key = _WORKSPACE_PATH_ARGUMENTS.get(name)
-    raw = arguments.get(key) if key else None
+    raw = _path_argument(name, arguments) if key else None
     if name == "run_python_code":
         raw = arguments.get("save_as")
         if isinstance(raw, str) and raw:
@@ -439,7 +367,7 @@ def _missing_path_error(name: str, arguments: dict) -> str | None:
     key = _PATH_ARGUMENTS.get(name)
     if key is None:
         return None
-    raw = arguments.get(key)
+    raw = _path_argument(name, arguments)
     if not isinstance(raw, str) or not raw.strip():
         return None
     path = Path(raw)
@@ -553,15 +481,7 @@ def _validate_arguments(name: str, parameters: dict | None, arguments: dict) -> 
 
 
 def build_system_prompt() -> str:
-    """Stage 6: memory is read once per turn, capped, and kept after the static block.
-
-    Placing it after the constant text keeps the cacheable prefix byte-identical
-    across iterations, and providers exclude cached tokens from rate limits.
-    """
-    memory = load_memory().strip()
-    if len(memory) > MEMORY_MAX_CHARS:
-        memory = memory[:MEMORY_MAX_CHARS] + "\n…[memory truncated]"
-    return f"{SYSTEM_PROMPT}\n\n--- Persistent Memory ---\n{memory or '(empty)'}"
+    return SYSTEM_PROMPT + ("\n\n--- AGENTS.md ---\n" + repo_context.rules if repo_context.rules else "")
 
 
 def _message_dict(message) -> dict:
@@ -582,8 +502,9 @@ def _message_dict(message) -> dict:
     }
     calls = getattr(message, "tool_calls", None)
     if calls:
-        normalised["tool_calls"] = [
-            {
+        normalised["tool_calls"] = []
+        for call in calls:
+            entry = {
                 "id": getattr(call, "id", ""),
                 "type": "function",
                 "function": {
@@ -591,8 +512,10 @@ def _message_dict(message) -> dict:
                     "arguments": getattr(getattr(call, "function", None), "arguments", "{}"),
                 },
             }
-            for call in calls
-        ]
+            extra = getattr(call, "extra_content", None)
+            if extra is not None:
+                entry["extra_content"] = extra
+            normalised["tool_calls"].append(entry)
     return normalised
 
 
@@ -694,26 +617,28 @@ def _parse_minimax_tool_calls(content: str) -> list[tuple[str, str]] | None:
 
 def _retry_after_seconds(headers, fallback: float) -> float:
     """Uses the provider's own retry hint instead of guessing."""
-    for key in ("retry-after", "x-ratelimit-reset-tokens"):
-        try:
-            raw = headers.get(key)
-        except AttributeError:
-            return fallback
-        if not raw:
+    hints = []
+    for key, raw in (headers or {}).items():
+        key = key.lower()
+        if key not in ("retry-after", "x-ratelimit-reset-tokens", "x-ratelimit-reset-requests"):
             continue
         text = str(raw).strip()
-        # Groq writes durations like "7.66s" or "1m2.4s""; plain seconds and
-        # milliseconds are handled too.
-        seconds = _seconds_from_header(text)
-        if seconds <= 0 and text.endswith("ms"):
-            try:
+        try:
+            if text.endswith("ms"):
                 seconds = float(text[:-2]) / 1000
-            except ValueError:
-                continue
-        if seconds <= 0:
+            elif key == "retry-after" and "," in text:
+                seconds = max(0, parsedate_to_datetime(text).timestamp() - time.time())
+            else:
+                seconds = _seconds_from_header(text)
+                if not seconds and text != "0":
+                    continue
+        except (TypeError, ValueError, OverflowError):
             continue
-        return max(1.0, min(seconds, 60.0))
-    return fallback
+        if math.isfinite(seconds) and seconds >= 0:
+            if key == "retry-after":
+                return seconds
+            hints.append(seconds)
+    return max(hints, default=fallback)
 
 
 def _log_usage(
@@ -745,13 +670,111 @@ def _log_usage(
 
 
 def _create_completion(client, **kwargs):
-    """Returns (response, headers); headers feed the pacing logic when available."""
-    try:
-        raw = client.chat.completions.with_raw_response.create(**kwargs)
-    except AttributeError:
-        # Older/alternate SDKs: no raw response handle, so no rate-limit headers.
-        return client.chat.completions.create(**kwargs), None
+    """Returns (response, headers); headers provide usage diagnostics when available."""
+    completions = client.chat.completions
+    raw_client = getattr(completions, "with_raw_response", None)
+    if raw_client is None:
+        return completions.create(**kwargs), None
+    raw = raw_client.create(**kwargs)
     return raw.parse(), getattr(raw, "headers", None)
+
+
+class ToolFallbackError(RuntimeError):
+    """The provider refused a plain-text no-tools fallback request."""
+
+
+FALLBACK_ACTION_CHARS = 200
+FALLBACK_RESULT_CHARS = 600
+NO_TOOLS_GUARD = (
+    "\n\n--- No tools available ---\n"
+    "Tools are not available for this response. Use the tool results already "
+    "gathered and respond directly in plain text. Do not call or describe a "
+    "tool call."
+)
+
+
+def _clip_text(value, limit: int) -> str:
+    text = str(value or "")
+    if len(text) <= limit:
+        return text
+    return text[:limit] + "…[truncated]"
+
+
+def _flatten_messages(messages: list) -> list[dict]:
+    """Turns assistant tool_calls/tool messages into plain text chat messages.
+
+    Returns a fresh list; the underlying session history is never mutated.
+    """
+    flattened: list[dict] = []
+    for raw in messages:
+        message = raw if isinstance(raw, dict) else _message_dict(raw)
+        role = message.get("role")
+        calls = message.get("tool_calls")
+        if calls:
+            parts = []
+            content = str(message.get("content") or "").strip()
+            if content:
+                parts.append(content)
+            for call in calls:
+                if isinstance(call, dict):
+                    function = call.get("function") or {}
+                    if not isinstance(function, dict):
+                        function = _message_dict(function)
+                    name = function.get("name", "tool")
+                    arguments = function.get("arguments", "{}")
+                else:
+                    function = getattr(call, "function", None)
+                    name = getattr(function, "name", "tool")
+                    arguments = getattr(function, "arguments", "{}")
+                parts.append(
+                    f"[Tool call: {name}({_clip_text(arguments, FALLBACK_ACTION_CHARS)})]"
+                )
+            flattened.append(
+                {"role": "assistant", "content": "\n".join(parts) or "[Tool call requested]"}
+            )
+            continue
+        if role == "tool":
+            call_id = message.get("tool_call_id", "")
+            label = f"[Tool result {call_id}]: " if call_id else "[Tool result]: "
+            flattened.append(
+                {
+                    "role": "user",
+                    "content": label
+                    + _clip_text(message.get("content"), FALLBACK_RESULT_CHARS),
+                }
+            )
+            continue
+        clean_role = role if role in ("system", "user", "assistant") else "user"
+        flattened.append(
+            {"role": clean_role, "content": message.get("content", "")}
+        )
+    return flattened
+
+
+def _flatten_payload(payload: list) -> list[dict]:
+    """Returns a no-tools payload copy with no tool_calls or tool roles."""
+    flattened: list[dict] = []
+    for raw in payload:
+        message = raw if isinstance(raw, dict) else _message_dict(raw)
+        if message.get("role") == "system":
+            content = str(message.get("content") or "")
+            if NO_TOOLS_GUARD.strip() not in content:
+                content += NO_TOOLS_GUARD
+            flattened.append({"role": "system", "content": content})
+        else:
+            flattened.extend(_flatten_messages([message]))
+    return flattened
+
+
+def _is_tool_use_failure(error_text: str) -> bool:
+    markers = (
+        "tool_use_failed",
+        "tool choice is none",
+        "model called a tool",
+        "tool_calls",
+        "tool calls are not allowed",
+    )
+    return any(marker in error_text for marker in markers)
 
 
 def _prepare_payload(
@@ -760,39 +783,32 @@ def _prepare_payload(
     tool_schemas,
     budget,
     allow_tools,
-    keep_options=(config.HISTORY_KEEP_EXCHANGES, 1, 0),
     model_id=None,
     provider=None,
+    measured_tokens=None,
 ):
     """Returns (payload, approx_tokens, fits, use_tools).
 
     Dropping the tool block is the cheapest way to keep a conversation that has
     grown close to the limit: fewer tokens, and a model that has to answer in
-    prose instead of calling another tool.
+    prose instead of calling another tool. The outbound no-tools copy flattens
+    raw tool_calls/tool messages into plain text and adds a direct-answer
+    guard, without mutating the session history.
     """
+    limit = budget if isinstance(budget, int) else budget.max_input_tokens
     if allow_tools:
-        payload, approx, fits = build_payload(
-            system_prompt,
-            messages,
-            tool_schemas,
-            budget,
-            keep_options,
-            model_id=model_id,
-            provider=provider,
-        )
-        if fits:
-            return payload, approx, True, True
+        if measured_tokens is None:
+            payload, approx, fits = build_payload(system_prompt, messages, tool_schemas, budget,
+                                                  model_id=model_id, provider=provider)
+            if fits:
+                return payload, approx, True, True
+        elif limit is None or measured_tokens <= limit:
+            payload = [{"role": "system", "content": system_prompt}, *messages]
+            return payload, measured_tokens, True, True
 
-    payload, approx, fits = build_payload(
-        system_prompt,
-        messages,
-        tool_schemas,
-        budget,
-        keep_options,
-        include_tools=False,
-        model_id=model_id,
-        provider=provider,
-    )
+    payload = _flatten_payload([{"role": "system", "content": system_prompt}, *messages])
+    approx = tokenization.estimate_tokens(payload, model_id, provider)
+    fits = limit is None or approx <= limit
     if allow_tools and fits:
         print("[Agent] Input does not fit with the tool block; sending without tools to force an answer.")
     return payload, approx, fits, False
@@ -808,48 +824,50 @@ def _request_completion(
     budget: models.RequestBudget,
     allow_tools=True,
 ):
-    """Calls the provider once, surviving the free tier's limits.
+    """Calls the provider once, handling reactive provider errors.
 
-    413 means this request's input is too large: compact everything and retry
-    once. 429 means the rolling window is exhausted: wait for as long as the
-    provider says. 5xx: bounded backoff. The client is built with max_retries=0 so
-    these decisions are made here, visibly, instead of inside the SDK.
+    413 or a context-length error compacts history once and retries once. 429
+    waits for the provider's retry hint. 5xx and transport errors use bounded
+    backoff. The client is built with max_retries=0 so these decisions are made
+    here, visibly, instead of inside the SDK.
     """
-    model_key = _rate_key(provider, model_name)
+    model_key = f"{provider}:{model_name}"
 
     # Automatic compaction is a request-path decision: it must see the system
     # prompt, the tool schemas and the whole history before it can know whether
     # the next request is expensive.
-    compaction = maybe_auto_compact(
-        system_prompt,
-        messages,
-        tool_schemas,
-        budget,
-        model_id=model_name,
-        provider=provider,
-        allow_tools=allow_tools,
-    )
-    if compaction.changed:
-        messages[:] = compaction.messages
-        print(
-            f"[Session] Auto-compacted ({compaction.turns} turns): "
-            f"~{compaction.before_tokens} -> ~{compaction.after_tokens} tokens, "
-            f"saved ~{compaction.reduction} ({compaction.percent_reduction:.0f}%), "
-            f"target {compaction.target_tokens:.0f} "
-            f"{'reached' if compaction.reached_target else 'not reached'}. "
-            f"Reason: {compaction.reason}."
+    measured_tokens = None
+    if config.AUTO_COMPACT and (budget.context_window or config.AUTO_COMPACT_THRESHOLD > 1):
+        compaction = maybe_auto_compact(
+            system_prompt,
+            messages,
+            tool_schemas,
+            budget,
+            model_id=model_name,
+            provider=provider,
+            allow_tools=allow_tools,
         )
-    elif (
-        config.DEBUG_TOKENS
-        and compaction.eligible
-        and compaction.before_tokens > compaction.threshold_tokens
-    ):
-        # Eligible and over threshold, yet nothing was worth changing: say why,
-        # including the protected floor, instead of silently retrying every turn.
-        print(
-            f"[Session] Auto-compaction left the request at ~{compaction.after_tokens} "
-            f"tokens (floor ~{compaction.floor_tokens}): {compaction.reason}."
-        )
+        measured_tokens = compaction.after_tokens
+        if compaction.changed:
+            messages[:] = compaction.messages
+            print(
+                "[Session] Auto-compacted: "
+                f"~{compaction.before_tokens} -> ~{compaction.after_tokens} tokens, "
+                f"saved ~{compaction.reduction} ({compaction.percent_reduction:.0f}%), "
+                f"target {compaction.target_tokens:.0f} "
+                f"{'reached' if compaction.reached_target else 'not reached'}. "
+                f"Reason: {compaction.reason}."
+            )
+        elif (
+            compaction.eligible
+            and compaction.before_tokens > compaction.threshold_tokens
+        ):
+            # Eligible and over threshold, yet nothing was worth changing: say why,
+            # including the protected floor, instead of silently retrying every turn.
+            print(
+                f"[Session] Auto-compaction left the request at ~{compaction.after_tokens} "
+                f"tokens (floor ~{compaction.floor_tokens}): {compaction.reason}."
+            )
 
     payload, approx, fits, use_tools = _prepare_payload(
         system_prompt,
@@ -859,6 +877,7 @@ def _request_completion(
         allow_tools,
         model_id=model_name,
         provider=provider,
+        measured_tokens=measured_tokens,
     )
     if not fits:
         raise BudgetExceeded(
@@ -869,73 +888,47 @@ def _request_completion(
             "enough. Use /clear or choose a model with a larger context window."
         )
 
-    # Project the request that is about to be sent, not only the totals already
-    # recorded: input estimate plus the reserved output.
-    projected_tokens = approx + budget.max_output_tokens
-    blocked = usage.guard(
-        model_name,
-        provider,
-        projected_tokens=projected_tokens,
-        projected_requests=1,
-    )
-    if blocked:
-        raise BudgetExceeded(blocked)
-
-    attempt = 0
-    delay = 2.0
+    transient_retries = rate_retries = 0
     shrunk = False
-    # OpenAI's newer reasoning models reject max_tokens and want
-    # max_completion_tokens instead. Most compatible providers accept the old
-    # name, so it is the default and the fallback is driven by the error text.
-    output_field = "max_tokens"
-
-    while attempt <= LLM_MAX_RETRIES:
-        attempt += 1
-        _pace_before_request(model_key, approx, budget.max_output_tokens)
-
-        kwargs = {
-            "model": model_name,
-            "messages": payload,
-            output_field: budget.max_output_tokens,
-        }
+    fallback_retried = False
+    while True:
+        kwargs = {"model": model_name, "messages": payload}
+        if budget.max_output_tokens is not None:
+            kwargs["max_tokens"] = budget.max_output_tokens
         if use_tools:
             kwargs["tools"] = tool_schemas
             kwargs["tool_choice"] = "auto"
+        # When tools are omitted, tool_choice is omitted too: some strict
+        # OpenAI-compatible backends reject tool_choice="none" beside an old
+        # tool transcript or with a model that still emits tool syntax.
 
         try:
+            context_view.capture(kwargs)
             response, headers = _create_completion(client, **kwargs)
         except Exception as exc:
             status = getattr(exc, "status_code", None)
             headers = getattr(getattr(exc, "response", None), "headers", None) or {}
             error_text = providers.redact_error(exc).lower()
 
-            if (
-                status == 400
-                and output_field == "max_tokens"
-                and "max_tokens" in error_text
-                and (
-                    "max_completion_tokens" in error_text
-                    or "not supported" in error_text
-                    or "unsupported" in error_text
-                )
-            ):
-                output_field = "max_completion_tokens"
-                print(
-                    "[Agent] Provider rejected max_tokens; retrying with "
-                    "max_completion_tokens."
-                )
-                continue
-
-            if status == 413 and not shrunk:
+            overflow = status == 413 or (status in (400, 422) and any(
+                marker in error_text for marker in ("context_length_exceeded", "maximum context length",
+                                                    "exceeds the context window", "context length limit", "context length exceeded",
+                                                    "maximum number of tokens allowed", "input token count exceeds")
+            ))
+            if overflow and shrunk:
+                raise RuntimeError(f"Context overflow after one compaction retry: {providers.redact_error(exc)}") from exc
+            if overflow:
                 shrunk = True
-                messages[:] = compact_history(messages, 0)
+                messages[:] = compact_history(
+                    system_prompt, messages, tool_schemas, budget, model_id=model_name,
+                    provider=provider, allow_tools=use_tools, target_tokens=1, keep_tokens=0,
+                ).messages
                 payload, approx, fits, use_tools = _prepare_payload(
                     system_prompt,
                     messages,
                     tool_schemas,
                     budget,
                     allow_tools and use_tools,
-                    keep_options=(0,),
                     model_id=model_name,
                     provider=provider,
                 )
@@ -946,32 +939,52 @@ def _request_completion(
                         f"(budget {budget.max_input_tokens})."
                     ) from exc
                 print(
-                    f"[Agent] Request too large; compacted history to ~{approx} tokens and retrying."
+                    f"[Agent] HTTP {status} context overflow; retry 1/1 now with ~{approx} input tokens."
                 )
                 continue
 
+            if status == 400 and _is_tool_use_failure(error_text):
+                if use_tools and not fallback_retried:
+                    fallback_retried = True
+                    use_tools = False
+                    payload = _flatten_payload(payload)
+                    print(
+                        "[Agent] HTTP 400; retry 1/1 now "
+                        "as a plain-text request without tools."
+                    )
+                    continue
+                raise ToolFallbackError(
+                    "provider rejected the plain-text fallback (400): "
+                    f"{providers.redact_error(exc)}"
+                ) from exc
+
             if status == 429:
-                if attempt > LLM_MAX_RETRIES:
-                    break
-                wait = _retry_after_seconds(headers, delay)
-                print(f"[Agent] Rate limited; waiting {wait:.0f}s (attempt {attempt}).")
+                maximum = 2
+                if rate_retries >= maximum:
+                    raise RuntimeError(f"Provider 429 kept failing after {maximum} retries.") from exc
+                wait = _retry_after_seconds(headers, 2 ** (rate_retries + 1))
+                rate_retries += 1
+                print(f"[Agent] HTTP 429; retry {rate_retries}/{maximum} in {wait:.2f}s.")
                 time.sleep(wait)
-                delay = min(delay * 2, 60.0)
                 continue
 
-            if status is not None and 500 <= int(status) < 600:
-                if attempt > LLM_MAX_RETRIES:
-                    break
-                wait = min(delay, 30.0) + random.uniform(0, 0.5)
-                print(f"[Agent] Provider error {status}; retrying in {wait:.1f}s.")
+            transport_error = isinstance(exc, (APIConnectionError, ConnectionError, TimeoutError))
+            if status in (500, 502, 503, 504) or (status is None and transport_error):
+                label = f"HTTP {status}" if status else type(exc).__name__
+                maximum = min(4, LLM_MAX_RETRIES)
+                if transient_retries >= maximum:
+                    raise RuntimeError(f"{label} kept failing after {maximum} retries.") from exc
+                wait = min(20, 2 ** min(transient_retries, 5) + random.uniform(0, 0.5))
+                wait = _retry_after_seconds(headers, wait)
+                transient_retries += 1
+                print(f"[Agent] {label}; retry {transient_retries}/{maximum} in {wait:.2f}s.")
                 time.sleep(wait)
-                delay = min(delay * 2, 60.0)
                 continue
 
             raise
         else:
             token_usage = TokenUsage.from_response(response)
-            _note_rate_limit(model_key, headers)
+            context_view.reported = token_usage
             _log_usage(approx, token_usage, headers, model_key)
             # Learn this model's real chars/token ratio from the provider's own
             # count, so a fallback estimate stops undercounting later requests.
@@ -992,13 +1005,11 @@ def _request_completion(
             )
             return response
 
-    raise RuntimeError(f"LLM provider kept failing after {LLM_MAX_RETRIES} retries.")
 
-
-def _truncation_notice(max_output: int) -> str:
+def _truncation_notice() -> str:
     """Marks an answer the provider cut off, instead of passing it off as complete."""
     return (
-        f"\n\n[Answer truncated at the model's {max_output}-token output limit. "
+        "\n\n[Answer truncated at the model's output limit. "
         "Ask for the rest, or raise that limit for one turn.]"
     )
 
@@ -1008,23 +1019,22 @@ def run_agent(user_prompt: str, messages: list, provider: str | None = None) -> 
     Takes a user prompt and the conversation message history, then executes
     the agentic loop (calling tools iteratively) until the model provides a final text response.
 
-    Raises AgentError when the turn could not finish (provider failure, spent
-    daily allowance, truncated tool call). Returning that text as if it were an
-    answer made a failed turn look successful, and saved it as history.
+    Raises AgentError when the turn could not finish (provider failure, context
+    overflow, truncated tool call). Returning that text as if it were an answer
+    made a failed turn look successful, and saved it as history.
     """
     provider = providers.normalize(provider or config.LLM_PROVIDER)
     client, model_name = get_llm_client(provider)
     tool_schemas, dispatch_tool = get_tooling()
 
-    # Split the limits into the request-size budget (context/input/output) and
-    # the provider's rate limits. Each provider/model can override either without
-    # changing the other.
+    # Context metadata comes from the models.dev catalog; explicit env
+    # overrides win. Rate limits stay reactive with the provider.
     budget = models.request_budget(model_name, provider)
 
     # Append the new user message to the history
     messages.append({"role": "user", "content": user_prompt})
 
-    # Stage 6: load memory once per turn instead of once per iteration.
+    # Keep the root rules fixed across the turn.
     system_prompt = build_system_prompt()
 
     # The server's default REPL session persists across turns; reset it so code
@@ -1068,6 +1078,18 @@ def run_agent(user_prompt: str, messages: list, provider: str | None = None) -> 
             print(f"[Agent Warning] {message}")
             messages.append({"role": "assistant", "content": message})
             raise AgentError(message) from exc
+        except ToolFallbackError as exc:
+            # Flatten the stored transcript once so a strict backend does not
+            # lock every later user turn into the same failing no-tools branch.
+            messages[:] = _flatten_messages(messages)
+            message = (
+                f"I stopped because the provider rejected the plain-text fallback: {exc}. "
+                "I flattened the old tool transcript so the next message can continue; "
+                "ask me to continue or use /clear."
+            )
+            print(f"[Agent Warning] {message}")
+            messages.append({"role": "assistant", "content": message})
+            raise AgentError(message) from exc
         except Exception as exc:
             raise AgentError(
                 f"Error communicating with LLM provider: {providers.redact_error(exc)}"
@@ -1086,7 +1108,7 @@ def run_agent(user_prompt: str, messages: list, provider: str | None = None) -> 
         # write_file body would replace a good file with a broken one.
         if finish_reason == "length" and detected_tool_calls:
             message = (
-                f"I reached the {budget.max_output_tokens}-token output limit while "
+                "I reached the model's output limit while "
                 "composing a tool call, so I did not run it. Ask me to retry that "
                 "step in smaller pieces."
             )
@@ -1243,8 +1265,8 @@ def run_agent(user_prompt: str, messages: list, provider: str | None = None) -> 
             messages.append({"role": "assistant", "content": content})
             if finish_reason == "length":
                 print(
-                    f"[Agent Warning] Answer hit the {budget.max_output_tokens}-token "
+                    "[Agent Warning] Answer hit the provider's "
                     "output limit; it is truncated."
                 )
-                return content + _truncation_notice(budget.max_output_tokens)
+                return content + _truncation_notice()
             return content

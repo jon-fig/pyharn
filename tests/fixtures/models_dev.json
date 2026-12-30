@@ -1,0 +1,77 @@
+{
+  "google": {
+    "id": "google",
+    "name": "Google",
+    "models": {
+      "gemini-test": {
+        "id": "gemini-test",
+        "name": "Gemini Test",
+        "reasoning": true,
+        "tool_call": true,
+        "attachment": true,
+        "structured_output": true,
+        "temperature": true,
+        "open_weights": false,
+        "modalities": {"input": ["text", "image", "pdf"], "output": ["text"]},
+        "limit": {"context": 1048576, "input": 900000, "output": 65536},
+        "cost": {"input": 1.25, "output": 10, "cache_read": 0.125, "cache_write": 0.5}
+      },
+      "gemini-3.8-flash": {
+        "id": "gemini-3.8-flash",
+        "name": "Gemini 3.8 Flash",
+        "reasoning": true,
+        "tool_call": true,
+        "limit": {"context": 1048576, "output": 65536},
+        "cost": {"input": 2, "output": 12}
+      },
+      "gemini-3.5-flash-lite": {
+        "id": "gemini-3.5-flash-lite",
+        "name": "Gemini 3.5 Flash Lite",
+        "reasoning": true,
+        "tool_call": true,
+        "limit": {"context": 1048576, "output": 65536}
+      },
+      "malformed": {
+        "id": "malformed",
+        "name": 42,
+        "reasoning": "yes",
+        "limit": "not-an-object",
+        "cost": ["bad"],
+        "modalities": {"input": "text"}
+      }
+    }
+  },
+  "groq": {
+    "id": "groq",
+    "name": "Groq",
+    "models": {
+      "openai/gpt-oss-20b": {
+        "id": "openai/gpt-oss-20b",
+        "name": "gpt-oss-20b",
+        "reasoning": true,
+        "tool_call": true,
+        "limit": {"context": 131072, "output": 65536}
+      },
+      "test-model": {
+        "id": "test-model",
+        "name": "Test Model",
+        "reasoning": false,
+        "tool_call": true,
+        "limit": {"context": 200000, "output": 32000},
+        "cost": {"input": 0, "output": 0}
+      }
+    }
+  },
+  "togetherai": {
+    "id": "togetherai",
+    "models": {
+      "together-model": {"id": "together-model", "limit": {"context": 32768, "output": 4096}}
+    }
+  },
+  "fireworks-ai": {
+    "id": "fireworks-ai",
+    "models": {
+      "fireworks-model": {"id": "fireworks-model", "limit": {"context": 65536, "output": 8192}}
+    }
+  }
+}

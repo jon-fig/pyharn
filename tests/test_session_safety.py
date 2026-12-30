@@ -25,11 +25,14 @@ class SessionSafetyTestCase(unittest.TestCase):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         self.path = Path(temporary.name) / "session.json"
-        self.saved = {"version": 1, "messages": [{"role": "user", "content": "keep me"}]}
+        self.saved = {"version": 1, "messages": [{"role": "user", "content": "keep me"}, {"role": "assistant", "content": "ok"}]}
         self.path.write_text(json.dumps(self.saved), encoding="utf-8")
         self.original = self.path.read_bytes()
 
-        patcher = mock.patch.object(session, "SESSION_FILE", self.path)
+        startup = mock.patch.object(main_module.config, "initialize_runtime")
+        startup.start()
+        self.addCleanup(startup.stop)
+        patcher = mock.patch.object(session.config, "SESSION_FILE", self.path)
         patcher.start()
         self.addCleanup(patcher.stop)
         session.set_session_enabled(True)
@@ -62,6 +65,7 @@ class SessionSafetyTestCase(unittest.TestCase):
             "builtins.input", side_effect=list(inputs)
         ), contextlib.redirect_stdout(output):
             main_module.main()
+        self.output = output.getvalue()
         return agent
 
     def test_no_session_disables_load_save_and_clear(self):
@@ -91,11 +95,88 @@ class SessionSafetyTestCase(unittest.TestCase):
         self.assertEqual(self.path.read_bytes(), self.original)
 
     def test_normal_saving_still_works(self):
-        messages = [{"role": "user", "content": "new conversation"}]
+        messages = [{"role": "user", "content": "new conversation"}, {"role": "assistant", "content": "ok"}]
         session.save_session(messages)
 
         self.assertEqual(session.load_session(), messages)
-        self.assertNotEqual(self.path.read_bytes(), self.original)
+        self.assertEqual(self.path.read_bytes(), self.original)
+
+    def test_start_fresh_continue_and_specific_id(self):
+        self.path.unlink()
+        self._run_main([], [EOFError()])
+        self.assertFalse((self.path.parent / "sessions").exists())
+        def answer(prompt, messages, **kwargs):
+            messages.extend([{"role": "user", "content": prompt}, {"role": "assistant", "content": "ok"}])
+            return "ok"
+        self._run_main([], ["first chat", EOFError()], answer)
+        first = session.records()[0]["id"]
+        self._run_main([], ["second chat", EOFError()], answer)
+        self.assertEqual([chat["title"] for chat in session.records()], ["second chat", "first chat"])
+        for flags, title in ((["-c"], "second chat"), (["-s", first[:-2]], "first chat")):
+            def inspect(prompt, messages, **kwargs):
+                self.assertEqual(messages[0]["content"], title)
+                return "ok"
+            self._run_main(flags, ["check", EOFError()], inspect)
+        with self.assertRaisesRegex(SystemExit, "Session not found"):
+            self._run_main(["--session", "nonexistent"], [])
+
+    def test_interrupted_turn_is_not_replayed(self):
+        def interrupt(prompt, messages, **kwargs):
+            self.assertEqual(messages, [])
+            messages.append({"role": "user", "content": prompt})
+            if prompt != "hello":
+                messages.append({"role": "assistant", "tool_calls": [{"id": "unfinished"}]})
+                raise KeyboardInterrupt
+            messages.append({"role": "assistant", "content": "hi"})
+            return "hi"
+        self._run_main([], ["unfinished request", "hello", EOFError()], interrupt)
+        self.assertIn("[Interrupted]", self.output)
+        self.assertEqual(session.load_session()[0]["content"], "hello")
+
+    def test_resume_sanitizes_and_persists_crash_tail(self):
+        complete = self.saved["messages"]
+        for tail in ([{"role": "user", "content": "dangling"}],
+                     [{"role": "user", "content": "dangling"},
+                      {"role": "assistant", "tool_calls": [{"id": "a"}, {"id": "b"}]},
+                      {"role": "tool", "tool_call_id": "a", "content": "done"}]):
+            session.fresh()
+            session.save_session(complete + tail)
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                self.assertEqual(session.load_session(), complete)
+            self.assertIn("interrupted turn", out.getvalue())
+            self.assertEqual(session.records()[0]["count"], len(complete))
+
+    def test_history_switch_delete_and_legacy_import_once(self):
+        self.assertEqual(session.load_session(), self.saved["messages"])
+        legacy_id = session.records()[0]["id"]
+        messages = self.saved["messages"].copy()
+        session.fresh()
+        session.save_session(messages)
+        current_id = session.records()[0]["id"]
+        self.assertIn("* #1", session.history_command(["list", "1"], messages))
+        messages.extend([{"role": "user", "content": "more"}, {"role": "assistant", "content": "ok"}])
+        with self.assertRaises(ValueError):
+            session.history_command(["#99"], messages)
+        main_module.context_view.capture({"messages": []})
+        session.history_command(["open", "#2"], messages)
+        self.assertIsNone(main_module.context_view.request)
+        self.assertEqual(len(messages), 2)
+        session.history_command(["resume", current_id], messages)
+        self.assertEqual(len(messages), 4)
+        session.history_command(["delete", legacy_id], messages)
+        self.assertEqual(len(messages), 4)
+        session.history_command(["delete", current_id], messages)
+        self.assertEqual(messages, [])
+        self.assertIn("No saved chats", session.history_command([], messages))
+        self.assertEqual(self.path.read_bytes(), self.original)
+
+    def test_new_preserves_chat_clear_only_discards_active(self):
+        def answer(prompt, messages, **kwargs):
+            self.assertEqual(messages, [])
+            messages.extend([{"role": "user", "content": prompt}, {"role": "assistant", "content": "ok"}])
+            return "ok"
+        self._run_main([], ["save this", "/new", "discard this", "/clear", "/history", EOFError()], answer)
+        self.assertEqual([chat["title"] for chat in session.records()], ["save this", "keep me"])
 
     def test_session_save_failure_does_not_terminate_repl(self):
         with mock.patch.object(main_module, "save_session", side_effect=OSError("disk full")):
@@ -117,8 +198,7 @@ class SessionSafetyTestCase(unittest.TestCase):
             run_agent=mock.Mock(side_effect=main_module.AgentError("provider down")),
         )
 
-        # Normal mode rewrites the file (saved_at changes), but the conversation
-        # must still be there rather than replaced by an empty list.
+        # A fresh failed chat cannot overwrite the imported conversation.
         self.assertEqual(
             session.load_session(), self.saved["messages"]
         )

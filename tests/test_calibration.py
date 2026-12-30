@@ -19,7 +19,7 @@ class CalibrationTestCase(unittest.TestCase):
         self.addCleanup(self._directory.cleanup)
         self._file = Path(self._directory.name) / "tokenizer.json"
 
-        patcher = mock.patch.object(tokenization, "CALIBRATION_FILE", self._file)
+        patcher = mock.patch.object(config, "CALIBRATION_FILE", self._file)
         patcher.start()
         self.addCleanup(patcher.stop)
 

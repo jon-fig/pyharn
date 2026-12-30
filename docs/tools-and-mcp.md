@@ -1,10 +1,21 @@
-# Tools and MCP
+# pyharn tools and MCP
 
-Every filesystem and Python operation is served by an
-[MCP](https://modelcontextprotocol.io) server over stdio. Using MCP means the
-tool implementation lives in a separate, replaceable process with a standard
-protocol: the harness only needs `tools/list` and `tools/call`, so the tool
-server can be updated or swapped without touching the agent loop.
+**Execution is workspace-oriented, not sandboxed.** Trusted/local execution
+uses the host user's filesystem and network permissions. Workspace path checks
+constrain file tools, not arbitrary Python.
+
+The selected workspace comes from `--workspace PATH` / `-C PATH`, otherwise
+cwd (or the lazy `workspace/` fallback inside the source checkout). Harness
+memory and sessions live outside it in the per-workspace state directory; see
+[configuration](configuration.md#workspace-and-state).
+
+Python execution, new-file writes/listings and environment operations are
+served by an [MCP](https://modelcontextprotocol.io) server over stdio. Repository
+discovery, search, ranged reads, patching, Git inspection and memory are native
+in-process tools (`src/native_tools.py` / `src/repo_tools.py`), so they remain
+available even if the MCP server cannot start. Using MCP for the remaining tools
+keeps that implementation in a separate, replaceable process: the harness only
+needs `tools/list` and `tools/call`.
 
 ## Server launch
 
@@ -18,8 +29,10 @@ server can be updated or swapped without touching the agent loop.
 - `MCP_SERVER_COMMAND` overrides the resolution; `MCP_SERVER_ARGS` (a JSON list)
   overrides the default arguments `["--dir", <workspace>, "--python-path",
   <harness interpreter>]`.
-- The child process is started with its working directory set to `workspace/`,
-  so relative paths resolve the same way for every tool.
+- The child process is started with its working directory set to the selected workspace,
+  so relative paths resolve the same way for every tool. `/cd` closes and restarts
+  the bridge with refreshed default arguments; custom `MCP_SERVER_ARGS` remain
+  authoritative and trigger a warning that they may still point elsewhere.
 - An optional `MCP_SANDBOX_COMMAND` (+ `MCP_SANDBOX_ARGS`) is prepended to the
   command line, so the whole server can run inside `bwrap`, firejail, `nsjail`
   or a container exec.
@@ -62,16 +75,71 @@ presentation:
 
 | Tool | What it does |
 |---|---|
-| `read_file` / `write_file` | Read / write a text file in the workspace |
-| `list_directory` | List a workspace directory |
+| `write_file` | Write a new text file in the workspace via MCP |
+| `list_directory` | List a workspace directory via MCP |
 | `run_python_code` | Inline Python in the agent venv, starting in the workspace |
 | `run_python_file` | Run a workspace `.py` file with the agent venv |
 | `clear_session` | Reset the persistent Python session |
 | `list_installed_packages` | Packages installed in the venv that runs agent code |
 | `list_python_environments` | Interpreters the tool server can use |
 | `install_package` | uv install into the agent venv, **only after user approval** |
+| `glob` | Native ignore-aware file discovery; sorted relative paths, `path` (empty means `.`), `max_results` (default 200, capped 1,000), `include_ignored` (default false), output-char cap and truncation notice |
+| `grep` | Native regex search with `path` (empty means `.`), `file_glob`, `case_sensitive`, `max_results` (default 100, capped 1,000), `include_ignored` (default false), 200-char line excerpts and truncation count |
+| `read_file` | Native numbered UTF-8 read with inclusive 1-based `start_line`/`end_line`; rejects binary/null/invalid-UTF-8 files |
+| `apply_patch` | Native strict preimage editor for one file (`create`/`update`/`delete`) with atomic replacement and structured JSON result/error |
+| `git_status` / `git_diff` | Native read-only Git inspection; `git_diff(path, staged)` supports path filtering and index mode |
+| `memory_read` / `memory_save` | Native on-demand access to external workspace notes (`save_memory` remains a callable compatibility alias) |
 | `python_environment_info` | Harness tool: interpreter, version, virtualenv, cwd, workspace, key package versions |
-| `save_memory` | Harness tool: append a note to `workspace/memory.md` |
+
+Native tools work without the Python server. `glob(pattern, path=".",
+max_results=200, include_ignored=False)` uses `git ls-files --cached --others
+--exclude-standard` when the workspace is a Git checkout and `git` is available,
+otherwise a Python walk that skips `.git`, `.venv`, `__pycache__`,
+`node_modules`, `build`, `dist` and `target`. Results are sorted and capped by
+result count and `TOOL_OUTPUT_MAX_CHARS`, with an explicit omitted-results
+notice. Empty or whitespace-only `path` values mean the workspace root (`.`).
+
+Setting `include_ignored=True` on `glob` or `grep` bypasses Git ignore rules
+(`.gitignore` and `.git/info/exclude`), so ignored local notes such as
+`task.md` become discoverable. In that mode the default heavy directories
+(`.venv`, `__pycache__`, `node_modules`, `build`, `dist`, `target`) are searched
+too; only `.git/` itself remains excluded, along with symlink escapes,
+non-regular files and the usual inventory/result caps.
+
+`grep(pattern, path=".", file_glob=None, case_sensitive=True, max_results=100,
+include_ignored=False)` uses `rg -l -0` only to prefilter matching files in
+bounded batches when `rg` is on `PATH`, then applies Python regex matching so
+excerpts/ordering are identical to the fallback. Unsupported/failed `rg` runs,
+binary/invalid-UTF-8 files, and over-limit `rg` output fall back safely to
+Python scanning; files over 4 MiB are skipped. Lines over 200 characters are
+clipped with an omitted-character marker.
+
+`read_file(file_path, start_line=1, end_line=None)` returns a header with total
+lines, truncation state and the next `start_line` to request; empty or invalid
+page bounds are errors. `apply_patch` takes one JSON `patch` object, for example:
+
+```json
+{"op":"update","path":"src/example.py","hunks":[{"line":4,"old":"count = 0\n","new":"count = 1\n"}]}
+```
+
+Hunks use original 1-based line numbers and exact text including line endings;
+they must be strictly ordered and non-overlapping. Use `create` with an empty
+preimage, or `delete` with the complete old contents and empty replacement. Each
+call edits one file via temp file + atomic replace (create is exclusive); a
+failed preimage or validation returns a JSON `{"error": ...}` without writing,
+and success returns `{"path","op","added","removed"}`.
+
+`git_status()` and `git_diff(path=None, staged=False)` run `git` with
+`cwd=config.WORKSPACE_DIR`, `--no-optional-locks`, `--literal-pathspecs`, explicit
+`--` before path arguments and a 10-second timeout. They never use a shell.
+Missing Git, a non-Git workspace or a Git failure is returned as a structured
+JSON error rather than an exception. Output is capped by `TOOL_OUTPUT_MAX_CHARS`;
+`git_diff` adds `[truncated; narrow by path]`.
+
+All native path inputs resolve against the resolved workspace root. Absolute
+paths, `..`, leading `-`, and symlink escapes are rejected. Also, a leading
+`workspace/` is **literal** (not stripped): a repository that contains a real
+`workspace/` directory is addressed accurately.
 
 Intentionally hidden: `list_sessions` and the server's code-templating helpers.
 Hiding is enforced twice — the schema filter **and** the dispatch path — so a
@@ -113,12 +181,12 @@ Before any call reaches the server:
    mismatches are named explicitly so the model can self-correct. Only the
    simple JSON-Schema subset is checked; `$ref`/combinators are left to the
    server, which owns the real validation.
-4. **Path normalisation and checks** — a redundant leading `workspace/` is
-   stripped from path arguments. Resolved paths for file tools and Python
-   `save_as` output are checked against the workspace, including existing
-   symlinks; missing relative paths are answered with the workspace location
-   and a listing of the nearest existing directory, instead of a generic server
-   error. These harness checks do not constrain arbitrary Python execution.
+4. **Path checks** — a leading `workspace/` means a literal subdirectory.
+   Resolved paths for native/file tools and Python `save_as` output are checked
+   against the workspace, including existing symlinks; missing relative paths
+   are answered with the workspace location and a listing of the nearest
+   existing directory, instead of a generic server error. These harness checks
+   do not constrain arbitrary Python execution.
 5. **Result formatting** — the MCP result is flattened to text, and long output
    is middle-truncated (see
    [token budget](token-budget-and-compaction.md)).
@@ -156,14 +224,14 @@ guess is reported as *unverified*, never as an installation failure.
 
 ## Workspace behaviour and limitations
 
-The MCP server is launched with `--dir` pointing at `workspace/`, so:
+The MCP server is launched with `--dir` pointing at the selected workspace, so:
 
 - tool paths are workspace-relative;
 - `run_python_code` starts in the workspace directory;
-- `memory.md` lives in the workspace so the agent can read it with its own
-  tools (but the harness is the writer).
+- root `AGENTS.md` is read from the workspace and nested files stay on demand;
+- `memory.md` lives in external state and is read only on demand.
 
-**`workspace/` is a working directory, not a security boundary.**
+**The workspace is a working directory, not a security boundary.**
 `run_python_code` executes real Python with the host user's filesystem and
 network access. The harness checks that paths passed to its file tools and
 `save_as` remain inside the resolved workspace, but this is not OS policy for

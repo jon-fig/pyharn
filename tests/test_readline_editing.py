@@ -1,23 +1,22 @@
-"""The CLI prompt must have line editing.
+"""The CLI prompt uses prompt_toolkit for interactive line editing.
 
 CPython enables line editing for input() only once the readline module is
-loaded, and it does that automatically only in the interactive REPL — a module
-run ("python -m src.main") starts without it. Before the fix, arrow keys, Home/
-End and Ctrl+A/E were echoed as raw escape sequences at the "You:" prompt and
-backspace could not cross a wrapped line.
+loaded, and that only covers simple single-line editing. The interactive REPL
+now uses src.prompt_input (prompt_toolkit) with visual-row Up/Down navigation;
+non-interactive stdin still falls back to plain input().
 """
 
 import sys
 import unittest
 
 
-@unittest.skipIf(sys.platform == "win32", "the Windows console edits lines natively")
-class ReadlineEditingTestCase(unittest.TestCase):
-    def test_importing_the_cli_loads_readline(self):
+class PromptEditingTestCase(unittest.TestCase):
+    def test_importing_the_cli_loads_prompt_toolkit(self):
         import src.main  # noqa: F401
 
-        self.assertIn("readline", sys.modules)
+        self.assertIn("prompt_toolkit", sys.modules)
 
+    @unittest.skipIf(sys.platform == "win32", "the Windows console edits lines natively")
     def test_approval_prompt_module_loads_readline(self):
         import src.approval  # noqa: F401
 

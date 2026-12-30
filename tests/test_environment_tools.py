@@ -29,7 +29,7 @@ class FakeBridge:
         return self.responses.get(name, "ok")
 
     def openai_schemas(self):
-        return []
+        return [{"function": {"name": "install_package"}}]
 
     def names(self):
         return [name for name, _ in self.calls]
@@ -528,15 +528,15 @@ class MissingPathTestCase(unittest.TestCase):
         self.assertIn("available:", result)
         self.assertEqual(bridge.calls, [])
 
-    def test_an_existing_file_reaches_the_server(self):
+    def test_an_existing_file_is_read_natively(self):
         target = config.WORKSPACE_DIR / "_presence_test.txt"
         target.write_text("hello", encoding="utf-8")
         self.addCleanup(lambda: target.unlink(missing_ok=True))
         bridge = FakeBridge({"read_file": "hello"})
         with mock.patch("src.mcp_client.get_bridge", return_value=bridge):
             _, dispatch = agent.get_tooling()
-            self.assertEqual(dispatch("read_file", {"file_path": target.name}), "hello")
-        self.assertEqual(bridge.names(), ["read_file"])
+            self.assertIn("1: hello", dispatch("read_file", {"file_path": target.name}))
+        self.assertEqual(bridge.names(), [])
 
 
 if __name__ == "__main__":

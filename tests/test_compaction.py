@@ -5,18 +5,17 @@ import json
 import unittest
 from unittest import mock
 
-from src import budget, config
-from src.models import RateLimits, RequestBudget
+from src import budget, config, main, model_catalog, models
+from src.models import RequestBudget
 
 
 def request_budget(limit: int) -> RequestBudget:
     return RequestBudget(
         model_id="test-model",
         provider="test",
-        context_window=None,
+        context_window=limit,
         max_input_tokens=limit,
         max_output_tokens=1000,
-        rate_limits=RateLimits(),
     )
 
 
@@ -59,44 +58,52 @@ def conversation(turns: int, output_chars: int = 2000, code_chars: int = 100) ->
 SYSTEM = "You are a test agent."
 
 
-def compact(messages, limit, threshold, target, keep=1, enabled=True):
+def compact(messages, limit, threshold, target, enabled=True):
     with mock.patch.object(config, "AUTO_COMPACT", enabled), mock.patch.object(
-        config, "AUTO_COMPACT_MIN_TURNS", 2
-    ), mock.patch.object(
         config, "AUTO_COMPACT_THRESHOLD", threshold
     ), mock.patch.object(
         config, "AUTO_COMPACT_TARGET", target
-    ), mock.patch.object(
-        budget, "HISTORY_KEEP_EXCHANGES", keep
     ):
         return budget.maybe_auto_compact(SYSTEM, messages, [], request_budget(limit))
 
 
 class CompactionTestCase(unittest.TestCase):
-    def test_not_eligible_on_first_turn(self):
-        messages = conversation(turns=1)
-        result = compact(messages, limit=10_000, threshold=0.0001, target=0.0001)
-        self.assertFalse(result.eligible)
-        self.assertFalse(result.changed)
-        self.assertEqual(result.turns, 1)
-        self.assertIn("minimum", result.reason)
-        self.assertEqual(result.reduction, 0)
-
-    def test_eligible_from_second_turn(self):
-        messages = conversation(turns=2)
-        result = compact(messages, limit=10_000, threshold=0.0001, target=0.0001)
-        self.assertEqual(result.turns, 2)
-        self.assertTrue(result.eligible)
+    def test_first_turn_can_compact(self):
+        result = compact(conversation(1, output_chars=40_000), 10_000, 0.8, 0.65)
         self.assertTrue(result.changed)
-        self.assertGreater(result.reduction, 0)
-        self.assertLess(result.after_tokens, result.before_tokens)
 
-    def test_stays_untouched_below_threshold(self):
-        messages = conversation(turns=2)
-        result = compact(messages, limit=10_000_000, threshold=0.6, target=0.5)
-        self.assertTrue(result.eligible)
+    def test_short_turns_stay_verbatim_in_outbound_payload(self):
+        messages = conversation(20, output_chars=50)
+        result = compact(messages, 983_040, 0.8, 0.65)
         self.assertFalse(result.changed)
-        self.assertIn("threshold", result.reason)
+        payload, _, fits = budget.build_payload(SYSTEM, messages, [], 983_040)
+        self.assertTrue(fits)
+        self.assertEqual(payload[1:], messages)
+
+    def test_model_window_triggers(self):
+        contexts = {"groq": 131_072, "gemini": 1_048_576}
+        metadata = lambda model, provider: mock.Mock(context=contexts[provider], output=65_536)
+        with mock.patch.dict("os.environ", {}, clear=True), mock.patch.object(
+            model_catalog, "model_metadata", side_effect=metadata
+        ):
+            for provider, model in [("groq", "openai/gpt-oss-20b"), ("gemini", "gemini-3.5-flash-lite")]:
+                limit = models.request_budget(model, provider).max_input_tokens
+                result = compact(conversation(1, output_chars=4 * limit), limit, 0.8, 0.65)
+                self.assertEqual(result.threshold_tokens, int(limit * 0.8))
+                self.assertTrue(result.changed)
+
+    def test_stop_after_oldest_exchange_when_one_reduction_suffices(self):
+        messages = conversation(4, output_chars=6000)
+        before = budget.measure_request(SYSTEM, messages, []).tokens
+        result = budget.compact_history(SYSTEM, messages, [], 8000, target_tokens=before - 500)
+        self.assertTrue(result.reached_target)
+        self.assertNotEqual(result.messages[2], messages[2])
+        self.assertEqual(result.messages[3:], messages[3:])
+
+    def test_unknown_context_only_uses_an_explicit_token_threshold(self):
+        for threshold, changed in ((0.85, False), (200, True)):
+            result = compact(conversation(3, output_chars=4000), None, threshold, 0.65)
+            self.assertEqual(result.changed, changed)
 
     def test_absolute_threshold_is_respected(self):
         messages = conversation(turns=2, output_chars=40_000)
@@ -138,18 +145,17 @@ class CompactionTestCase(unittest.TestCase):
         self.assertEqual(messages, original)
 
     def test_no_stale_exchanges_to_collapse(self):
-        # Two turns (so compaction is eligible) but only one exchange, which is
-        # the one the automatic path always keeps verbatim.
+        # The entire recent exchange fits inside the token keep budget.
         messages = [
             {"role": "user", "content": "User instruction 1"},
             {"role": "assistant", "content": "Finished turn 1"},
             {"role": "user", "content": "User instruction 2"},
-            *exchange("call_2", "print(2)", "result\n" * 2000),
+            *exchange("call_2", "print(2)", "result\n" * 500),
             {"role": "assistant", "content": "Finished turn 2"},
         ]
         result = compact(messages, limit=10_000, threshold=0.0001, target=0.0001)
         self.assertFalse(result.changed)
-        self.assertIn("no stale", result.reason)
+        self.assertIn("protected", result.reason)
 
     def test_disabled_compaction(self):
         messages = conversation(turns=3, output_chars=20_000)
@@ -171,31 +177,27 @@ class CompactionTestCase(unittest.TestCase):
         messages = [{"role": "user", "content": "x" * 40_000}]
         result = compact(messages, limit=500, threshold=0.0001, target=0.0001)
         self.assertFalse(result.changed)
-        self.assertFalse(result.changed and result.after_tokens <= result.target_tokens)
+        self.assertGreater(result.after_tokens, result.target_tokens)
+        self.assertIn("protected", result.reason)
 
-    def test_manual_compact_collapses_every_exchange(self):
-        messages = conversation(turns=2, code_chars=4_000)
-        compacted = budget.compact_history(messages, keep_exchanges=0)
-        self.assertEqual(compacted[0]["content"], "User instruction 1")
-        for message in compacted:
-            if message.get("role") == "tool":
-                self.assertTrue(message["content"].startswith("run_python_code(...) -> ok"))
-            if message.get("role") == "assistant" and message.get("tool_calls"):
-                arguments = message["tool_calls"][0]["function"]["arguments"]
-                self.assertIn("chars collapsed", arguments)
-
-    # --- improved compaction ------------------------------------------------
-
-    def test_summary_level_keeps_the_first_line_of_a_result(self):
-        messages = conversation(turns=2, output_chars=8_000, code_chars=10)
-        compacted = budget.compact_history(
-            messages, keep_exchanges=1, detail=budget.DETAIL_SUMMARY
-        )
-        collapsed = compacted[2]["content"]
-        self.assertTrue(collapsed.startswith("run_python_code(...) -> ok ("))
-        self.assertIn("first line: result", collapsed)
-        # The newest exchange stays verbatim at this level too.
-        self.assertEqual(compacted[5], messages[5])
+    def test_manual_command_works_with_auto_off(self):
+        for arguments in ([], ["1800"]):
+            messages = conversation(6, output_chars=2600)
+            newest = copy.deepcopy(messages[-4:])
+            with mock.patch.object(config, "AUTO_COMPACT", False), mock.patch.object(
+                main.agent, "get_tooling", return_value=([], None)
+            ), mock.patch.object(main.models, "active", return_value="test"), mock.patch.object(
+                main.models, "request_budget", return_value=request_budget(4000)
+            ), mock.patch.object(main, "save_session") as save:
+                summary = main._compact_command(messages, "test", arguments)
+                self.assertIn("tokens, saved ~", summary)
+                self.assertEqual(messages[-4:], newest)
+                self.assertIn("first line: result", messages[2]["content"])
+                save.assert_called_once()
+                self.assertLessEqual(budget.measure_request(main.agent.build_system_prompt(), messages, []).tokens,
+                                     int(arguments[0]) if arguments else 2600)
+        for args in (["0"], ["-1"], ["2.3"], ["bad"], ["1", "2"]):
+            self.assertIn("Usage", main._compact_command([], "test", args))
 
     def test_automatic_compaction_prefers_the_informative_summary(self):
         messages = conversation(turns=2, output_chars=40_000)
@@ -220,7 +222,7 @@ class CompactionTestCase(unittest.TestCase):
             {"role": "user", "content": "Try again"},
             *exchange("call_2", "print(2)", "ok"),
         ]
-        compacted = budget.compact_history(messages, keep_exchanges=1)
+        compacted = budget.compact_history(SYSTEM, messages, [], 400, target_tokens=1).messages
         error_text = compacted[2]["content"]
         self.assertTrue(error_text.startswith("Error"))
         self.assertIn("data.csv", error_text)
@@ -235,23 +237,19 @@ class CompactionTestCase(unittest.TestCase):
 
     def test_repeated_compaction_is_idempotent(self):
         messages = conversation(turns=3, output_chars=8_000)
-        first = budget.compact_history(
-            messages, keep_exchanges=1, detail=budget.DETAIL_SUMMARY
-        )
-        second = budget.compact_history(
-            first, keep_exchanges=1, detail=budget.DETAIL_SUMMARY
-        )
+        first = compact(messages, 10_000, 0.001, 0.001).messages
+        second = compact(first, 10_000, 0.001, 0.001).messages
         # Already-collapsed results are never rewritten as "ok (0.0 KB)".
         self.assertEqual(second, first)
 
         result = compact(first, limit=10_000, threshold=0.0001, target=0.0001)
         self.assertFalse(result.changed)
-        self.assertIn("no stale", result.reason)
+        self.assertIn("protected", result.reason)
 
     def test_accounting_reports_before_after_saved_and_percentage(self):
-        messages = conversation(turns=2, output_chars=8_000)
+        messages = conversation(turns=4, output_chars=8_000)
         before = budget.measure_request(
-            SYSTEM, messages, [], request_budget(20_000), compact=False
+            SYSTEM, messages, [], request_budget(20_000)
         ).tokens
         result = compact(messages, limit=20_000, threshold=0.0001, target=0.0001)
         self.assertTrue(result.changed)

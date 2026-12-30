@@ -28,7 +28,7 @@ class TokenizerTestCase(unittest.TestCase):
         self._directory = tempfile.TemporaryDirectory()
         self.addCleanup(self._directory.cleanup)
         patcher = mock.patch.object(
-            tokenization,
+            tokenization.config,
             "CALIBRATION_FILE",
             Path(self._directory.name) / "tokenizer.json",
         )

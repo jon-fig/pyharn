@@ -49,7 +49,6 @@ DEFAULT_CHARS_PER_TOKEN = 4.0
 # record_calibration): a family tokenizer can differ from chars/4 by a wide
 # margin. Observations are smoothed and clamped so one odd response cannot skew
 # every later estimate.
-CALIBRATION_FILE = config.SESSION_FILE.parent / "tokenizer.json"
 MIN_CHARS_PER_TOKEN = 1.5
 MAX_CHARS_PER_TOKEN = 8.0
 CALIBRATION_SMOOTHING = 0.5
@@ -137,7 +136,7 @@ _CALIBRATION_CACHE: dict[str, dict] | None = None
 
 def _read_calibration() -> dict:
     try:
-        data = json.loads(CALIBRATION_FILE.read_text(encoding="utf-8"))
+        data = json.loads(config.CALIBRATION_FILE.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return {}
     entries = data.get("models") if isinstance(data, dict) else None
@@ -153,12 +152,12 @@ def _calibration_entries() -> dict:
 
 def _write_calibration(entries: dict) -> None:
     try:
-        CALIBRATION_FILE.parent.mkdir(parents=True, exist_ok=True)
-        temporary = CALIBRATION_FILE.with_suffix(".tmp")
+        config.CALIBRATION_FILE.parent.mkdir(parents=True, exist_ok=True)
+        temporary = config.CALIBRATION_FILE.with_suffix(".tmp")
         temporary.write_text(
             json.dumps({"version": 1, "models": entries}, indent=2), encoding="utf-8"
         )
-        os.replace(temporary, CALIBRATION_FILE)
+        os.replace(temporary, config.CALIBRATION_FILE)
     except OSError:
         # Calibration is an optimisation: a read-only .agent/ must not break a turn.
         pass

@@ -62,6 +62,17 @@ class TokenUsageTestCase(unittest.TestCase):
         self.assertIsNone(TokenUsage.from_mapping({"total_tokens": True}).total)
         self.assertEqual(TokenUsage.from_mapping({"total_tokens": -5}).total, 0)
 
+    def test_prompt_cache_fields_cover_provider_variants(self):
+        for mapping, expected in (
+            ({"prompt_tokens": 10, "cached_tokens": 4}, 4),
+            ({"prompt_tokens": 10, "input_tokens_details": {"cached_tokens": 6}}, 6),
+            ({"prompt_tokens": 10, "prompt_cache_hit_tokens": 7}, 7),
+            ({"input_tokens": 10, "cache_read_input_tokens": 8}, 8),
+        ):
+            with self.subTest(mapping=mapping):
+                self.assertEqual(TokenUsage.from_mapping(mapping).cached, expected)
+        self.assertIn("cached=4", TokenUsage(input=10, cached=4).describe())
+
     def test_sdk_objects_are_read_by_attribute(self):
         response = SimpleNamespace(
             usage=SimpleNamespace(prompt_tokens=11, completion_tokens=4, total_tokens=15)
