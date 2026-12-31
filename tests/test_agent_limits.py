@@ -1,5 +1,7 @@
 """Per-turn tool-execution ceiling and duplicate-call semantics."""
 
+import contextlib
+import io
 import json
 import unittest
 from types import SimpleNamespace
@@ -102,6 +104,82 @@ class DuplicateToolCallTestCase(unittest.TestCase):
         self.assertTrue(
             tool_messages(messages)[1]["content"].startswith("[Not executed again:")
         )
+
+
+class IterationLimitHonestyTestCase(unittest.TestCase):
+    def _run(self, responses, max_iterations=1, max_tool_calls=40):
+        calls: list[tuple[str, bool]] = []
+        iterator = iter(responses)
+
+        def fake_completion(
+            client, provider, model_name, system_prompt, messages, tool_schemas, budget,
+            allow_tools=True,
+        ):
+            calls.append((system_prompt, allow_tools))
+            return next(iterator)
+
+        def dispatch(name, arguments):
+            return "session cleared"
+
+        output = io.StringIO()
+        messages: list[dict] = []
+        with mock.patch.object(
+            agent, "get_llm_client", return_value=(object(), "test-model")
+        ), mock.patch.object(
+            agent, "get_tooling", return_value=([], dispatch)
+        ), mock.patch.object(
+            agent, "build_system_prompt", return_value="system"
+        ), mock.patch.object(
+            agent, "_request_completion", side_effect=fake_completion
+        ), mock.patch.object(
+            config, "MAX_ITERATIONS", max_iterations
+        ), mock.patch.object(
+            config, "MAX_TOOL_CALLS_PER_TURN", max_tool_calls
+        ), contextlib.redirect_stdout(output):
+            result = agent.run_agent("do the thing", messages, provider="test")
+        return result, messages, calls, output.getvalue()
+
+    def test_iteration_cap_sends_honest_no_tools_prompt_and_cli_notice(self):
+        result, messages, calls, output = self._run([final_response("done")], max_iterations=1)
+        self.assertEqual(result, "done")
+        self.assertEqual(len(calls), 1)
+        prompt, allow_tools = calls[0]
+        self.assertFalse(allow_tools)
+        self.assertIn("MAX_ITERATIONS (1)", prompt)
+        self.assertIn("what you actually completed", prompt)
+        self.assertIn("what remains undone", prompt)
+        self.assertIn("Never claim a file was modified", prompt)
+        self.assertIn("[Agent] Reached MAX_ITERATIONS (1); summarizing without further tool calls.", output)
+
+    def test_tool_call_cap_forces_honest_final_no_tools_response(self):
+        result, messages, calls, output = self._run(
+            [tool_response(2), final_response("done")], max_iterations=25, max_tool_calls=1
+        )
+        self.assertEqual(result, "done")
+        self.assertEqual(len(calls), 2)
+        self.assertTrue(calls[0][1])
+        self.assertFalse(calls[1][1])
+        self.assertIn("MAX_TOOL_CALLS_PER_TURN (1)", calls[1][0])
+        self.assertIn(
+            "[Agent] Reached MAX_TOOL_CALLS_PER_TURN (1); summarizing without further tool calls.",
+            output,
+        )
+        skipped = [m for m in messages if m.get("role") == "tool" and "not run" in m["content"]]
+        self.assertTrue(skipped)
+
+    def test_empty_forced_answer_does_not_claim_work_was_completed(self):
+        result, messages, calls, output = self._run([final_response("")], max_iterations=1)
+        self.assertIn("MAX_ITERATIONS (1)", result)
+        self.assertIn("No further tools were executed", result)
+        self.assertIn("remaining work is not done", result)
+        self.assertEqual(messages[-1]["role"], "assistant")
+
+    def test_empty_reply_with_tools_available_is_not_a_limit(self):
+        result, messages, calls, _ = self._run([final_response("  ")], max_iterations=2)
+        self.assertTrue(calls[0][1])
+        self.assertIn("empty reply", result)
+        self.assertNotIn("limit", result.lower())
+        self.assertEqual(messages[-1], {"role": "assistant", "content": result})
 
 
 if __name__ == "__main__":

@@ -100,6 +100,10 @@ class InteractiveInput:
         session = self._ensure_session(Path(config.STATE_DIR))
         return session.prompt(prompt)
 
+    async def read_async(self, prompt: str) -> str:
+        session = self._ensure_session(Path(config.STATE_DIR))
+        return await session.prompt_async(prompt)
+
 
 _interactive = InteractiveInput()
 
@@ -115,3 +119,10 @@ def read_input(prompt: str = "") -> str:
     if not sys.stdin.isatty():
         return input(prompt)
     return _interactive.read(prompt)
+
+
+async def read_input_async(prompt: str = "") -> str:
+    """Async prompt_toolkit input; non-TTY stdin keeps plain input()."""
+    if not sys.stdin.isatty():
+        return input(prompt)
+    return await _interactive.read_async(prompt)

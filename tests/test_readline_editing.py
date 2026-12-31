@@ -1,13 +1,13 @@
-"""The CLI prompt uses prompt_toolkit for interactive line editing.
+"""Prompt input uses prompt_toolkit; src/ no longer imports readline.
 
-CPython enables line editing for input() only once the readline module is
-loaded, and that only covers simple single-line editing. The interactive REPL
-now uses src.prompt_input (prompt_toolkit) with visual-row Up/Down navigation;
-non-interactive stdin still falls back to plain input().
+The interactive REPL uses src.prompt_input (prompt_toolkit) with visual-row
+Up/Down navigation; non-interactive stdin still falls back to plain input().
+Approvals reuse prompt_input in interactive terminals and deny headless requests.
 """
 
 import sys
 import unittest
+from pathlib import Path
 
 
 class PromptEditingTestCase(unittest.TestCase):
@@ -16,11 +16,20 @@ class PromptEditingTestCase(unittest.TestCase):
 
         self.assertIn("prompt_toolkit", sys.modules)
 
-    @unittest.skipIf(sys.platform == "win32", "the Windows console edits lines natively")
-    def test_approval_prompt_module_loads_readline(self):
-        import src.approval  # noqa: F401
+    def test_no_source_module_imports_readline(self):
+        source = Path(__file__).resolve().parent.parent / "src"
+        offenders = []
+        for path in source.glob("*.py"):
+            text = path.read_text(encoding="utf-8")
+            if "import readline" in text or "from readline import" in text:
+                offenders.append(path.name)
+        self.assertEqual(offenders, [])
 
-        self.assertIn("readline", sys.modules)
+    def test_approval_uses_prompt_input_boundary(self):
+        import src.approval as approval
+
+        self.assertTrue(hasattr(approval, "prompt_input"))
+        self.assertFalse(hasattr(approval, "readline"))
 
 
 if __name__ == "__main__":

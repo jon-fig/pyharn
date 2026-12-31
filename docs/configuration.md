@@ -70,6 +70,9 @@ Precedence per value: `NAME_*` → `AI_*` → built-in preset. See
 | `MODELS_DEV_TIMEOUT` | `8` | Fetch timeout in seconds for `models.dev`. |
 | `PYHARN_MODELS_DEV_CACHE` / `MODELS_DEV_CACHE_FILE` | `${XDG_DATA_HOME:-~/.local/share}/pyharn/models-dev-cache.json` | Shared catalog cache path override (24h TTL). |
 | `LLM_TIMEOUT` | `60` | Numeric SDK timeout in seconds. SDK retries are disabled. |
+| `LLM_STREAM` | `1` | Stream responses and assemble text/tool deltas live; `0` uses the single-response path. |
+| `SHOW_THINKING` | `1` | Display provider reasoning (`reasoning_content` / `reasoning` / `thought`) when returned; `0` hides it. Thinking is never stored in conversation history. |
+| `THINKING_REQUEST` | `off` | `off` keeps requests strictly OpenAI-compatible. `auto` sends provider-specific thinking opt-in fields only for known providers (`openrouter`, `gemini`) and retries once without the field if HTTP 400 rejects it. |
 
 Context metadata comes from the cached `models.dev` catalog unless a provider,
 model or global environment override is set. Rate limits are not configured
@@ -79,7 +82,7 @@ locally; providers are handled reactively through HTTP 429 responses.
 
 | Variable | Default | Purpose |
 |---|---|---|
-| `TOOL_OUTPUT_MAX_CHARS` | `4000` | **Character** cap on one tool result as it enters history (middle-truncated). |
+| `TOOL_OUTPUT_MAX_CHARS` | `32000` | **Character** cap on one tool result as it enters history (middle-truncated). |
 | `MEMORY_MAX_CHARS` | `1200` | Character cap for per-workspace notes returned on demand. |
 | `AUTO_COMPACT` | `auto` | Set `off` for manual `/compact` only; boolean spellings still work. |
 | `AUTO_COMPACT_THRESHOLD` | `0.85` | Trigger above this fraction or absolute token count (>1), of the known model context; unknown windows need an absolute threshold. Legacy `AUTOCOMPACT_TOKEN_FRACTION` is accepted. |
@@ -89,10 +92,10 @@ locally; providers are handled reactively through HTTP 429 responses.
 
 | Variable | Default | Purpose |
 |---|---|---|
-| `MAX_ITERATIONS` | `8` | Model calls per user turn. |
-| `MAX_TOOL_CALLS_PER_TURN` | `20` | Tool *executions* per user turn (one model call can request many). |
+| `MAX_ITERATIONS` | `25` | Model calls per user turn. Reaching it forces an honest no-tools summary. |
+| `MAX_TOOL_CALLS_PER_TURN` | `40` | Tool *executions* per user turn (one model call can request many). Reaching it also forces an honest no-tools summary. |
 | `DEDUPE_TOOL_CALLS` | `0` | By default identical calls re-execute (results can differ). `1`/`true`/`yes`/`on` replays the earlier result instead. |
-| `LLM_MAX_RETRIES` | `4` | Up to four retries after a transient failure (five attempts total). HTTP 429 allows two retries. The OpenAI SDK itself is built with `max_retries=0`. |
+| `LLM_MAX_RETRIES` | `4` | Number of retries after a transient failure (five attempts total by default). HTTP 429 separately allows two retries. The OpenAI SDK itself is built with `max_retries=0`. |
 
 Native repository tools share `TOOL_OUTPUT_MAX_CHARS` for their result caps:
 `glob` defaults to 200 results and `grep` to 100 (both capped at 1,000), grep
@@ -126,19 +129,49 @@ rate-limit variables.
 | `MCP_STARTUP_TIMEOUT` | `60` | Seconds for the server to become ready. |
 | `MCP_CALL_TIMEOUT` | `300` | Seconds for one tool call. A timed-out call is cancelled best-effort. |
 
-## Package installation approval
+## Unified approvals
+
+Every category uses `ask`, `allow` or `deny`. Non-interactive runs deny any `ask` category. Interactive prompts show the exact action and offer `[y]es once / [s]ession allow / [n]o (deny)`; session allows live in memory and clear on `/new`, `/clear`, `/cd` or exit.
 
 | Variable | Default | Purpose |
 |---|---|---|
-| `MCP_INSTALL_APPROVAL` | `ask` | `ask` prompts on the terminal that started the agent; `deny` refuses every install without asking. A session without an interactive terminal denies by default. |
-| `UV_COMMAND` | `uv` | Executable name or path used for user-approved runtime package installs. The command must resolve on `PATH` or be an executable path. |
+| `APPROVAL_FILE_WRITE` | `ask` | `write_file` and `apply_patch` (set `allow` to skip prompts). |
+| `APPROVAL_SHELL` | `ask` | `run_command` shell or argv execution. |
+| `APPROVAL_PACKAGE_INSTALL` | `ask` | `install_package`; legacy `MCP_INSTALL_APPROVAL=ask\|deny` remains accepted. |
+| `APPROVAL_NETWORK` | `ask` | Network opt-in for restricted `run_command`. |
+| `APPROVAL_EXTERNAL_MCP` | `ask` | External MCP tool calls. |
+| `MCP_INSTALL_APPROVAL` | `ask` | Legacy package-install alias; explicit `APPROVAL_PACKAGE_INSTALL` wins. |
+| `UV_COMMAND` | `uv` | Executable name or path used for approved runtime package installs. |
 
-## Optional sandbox configuration
+## Command runner and sandbox
 
 | Variable | Default | Purpose |
 |---|---|---|
+| `RUN_COMMAND_TIMEOUT` | `60` | Default timeout in seconds for one `run_command` call. |
+| `RUN_COMMAND_MAX_TIMEOUT` | `300` | Upper bound; a larger per-call timeout is clamped to this value. |
+| `EXEC_SANDBOX_MODE` | `trusted` | `trusted` runs directly (banner: `sandbox: off (trusted)`); `restricted` wraps `run_command` in `bwrap` (banner: `sandbox: bwrap (restricted)`) and fails closed when bwrap or user namespaces are unavailable. |
+| `EXEC_SANDBOX_NET` | `0` | When `restricted`, `0` passes `--unshare-net`; `1` allows network after the `network` approval policy is satisfied. |
 | `MCP_SANDBOX_COMMAND` | *(empty)* | OS-level launcher (e.g. `bwrap`, `firejail`, `nsjail`) prepended to the MCP server command. |
 | `MCP_SANDBOX_ARGS` | *(empty)* | JSON list of launcher arguments, prepended before the server command. |
+
+`/undo` checkpoints live in `<state>/checkpoints/` (outside the workspace) and keep the latest 20 per workspace. They capture only files mutated by agent `write_file`/`apply_patch` calls and never run Git restore/reset commands. `run_command` side effects are not automatically rolled back.
+
+## Interactive queued prompts and cancellation
+
+On an interactive TTY, `src/runtime.py` runs each turn in a worker thread while
+the prompt stays responsive. Normal text typed during a turn is queued FIFO and
+runs automatically next. Busy-safe commands are `/queue`, `/queue clear`,
+`/cancel` (alias `/stop`), `/steer <prompt>` and `/help`. State-mutating commands
+(`/new`, `/clear`, `/cd`, `/history <id|delete>`, `/undo`, `/compact`,
+`/provider`, `/model`, `/models refresh`) refuse while busy with
+`Turn in progress — wait or run /cancel first.`
+
+Approvals are asked on the foreground terminal with
+`[y]es once / [s]ession allow / [n]o (deny)`; the worker thread never reads
+stdin. EOF, empty input or cancelling during an approval denies it. Ctrl+C
+cancels an active turn without exiting; Ctrl+C while idle exits as before.
+Session files are saved only on the foreground loop after a turn finishes.
+Non-TTY stdin keeps the synchronous fallback REPL.
 
 Note that `workspace/` is **not** a security boundary by itself; see
 [tools-and-mcp.md](tools-and-mcp.md#workspace-behaviour-and-limitations).

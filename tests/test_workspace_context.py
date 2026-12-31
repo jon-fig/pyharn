@@ -49,7 +49,7 @@ class ContextTest(unittest.TestCase):
             self.assertEqual(prompt[:len(agent.SYSTEM_PROMPT)], agent.SYSTEM_PROMPT)
 
     def test_static_prompt_names_exact_paths_and_stays_byte_stable(self):
-        self.assertIn("When the user names a file or folder", agent.SYSTEM_PROMPT)
+        self.assertIn("If a named file is missing from default glob results", agent.SYSTEM_PROMPT)
         self.assertIn("include_ignored=True", agent.SYSTEM_PROMPT)
         self.assertEqual(agent.build_system_prompt(), agent.SYSTEM_PROMPT)
         prompts = []

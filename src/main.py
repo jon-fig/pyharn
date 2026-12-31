@@ -9,9 +9,13 @@ real catalogue over GET /models.
 """
 
 import argparse
+import asyncio
+import sys
 
 from src import (
     agent,
+    approval,
+    checkpoints,
     config,
     context_view,
     memory,
@@ -20,9 +24,11 @@ from src import (
     prompt_input,
     providers,
     repo_context,
+    sandbox,
     session,
     usage,
 )
+from src.runtime import BUSY_MESSAGE, EventRenderer, Runtime
 from src.workspace import WorkspaceSwitcher
 from src.agent import AgentError, run_agent
 from src.budget import compact_history, estimate_tokens
@@ -48,7 +54,13 @@ HELP = """Commands:
   /new              save this chat and start fresh
   /clear            discard this chat and its saved copy
   /history          list saved chats; /history [open|resume|delete] ID-or-number
+  /undo             revert the latest checkpoint's agent file edits
+  /undo list        list checkpoints (alias /checkpoints); /undo --force overrides hash checks
   /compact [target_tokens]  shorten older tool exchanges toward a token target
+  /queue            list pending queued prompts (busy-safe)
+  /queue clear      clear queued prompts (busy-safe)
+  /cancel           cancel the active turn immediately (alias /stop, busy-safe)
+  /steer <prompt>   cancel the active turn and run <prompt> next (busy-safe)
   /help             show this help
   exit              quit (history is saved unless --no-session was given)"""
 
@@ -279,6 +291,242 @@ def _handle_provider(argument: str, provider: str) -> str:
     return endpoint.name
 
 
+def _handle_slash_command(user_input, provider, messages, switcher):
+    """Executes one slash command; returns (provider, exit_requested)."""
+    command = user_input.lower()
+    parts = user_input.split(maxsplit=1)
+    verb = parts[0]
+    argument = parts[1] if len(parts) == 2 else ""
+    if verb.lower() == "/cd":
+        switched = switcher.switch(argument.strip(), messages)
+        print(switched)
+        if not switched.startswith(("Workspace switch failed", "Usage:", "Already in")):
+            approval.clear_session_allows()
+        return provider, False
+    if verb.lower() in ("/mem", "/context"):
+        try:
+            if verb.lower() == "/mem":
+                print(memory.memory_command(argument))
+            elif not argument:
+                schemas = agent.get_tooling()[0] if context_view.request is None else []
+                print(context_view.describe(agent.SYSTEM_PROMPT, repo_context.rules, schemas,
+                                            messages, provider, models.active(provider)))
+            elif argument.split(maxsplit=1)[0] == "save":
+                print(context_view.save(argument.partition(" ")[2].strip() or None))
+            else:
+                print("Usage: /context [save [PATH]]")
+        except (OSError, ValueError) as exc:
+            print(f"{verb}: {exc}")
+        return provider, False
+
+    if command == "/help":
+        print(HELP)
+        return provider, False
+
+    if verb.lower() == "/queue":
+        print("No queued prompts.")
+        return provider, False
+    if verb.lower() in ("/cancel", "/stop"):
+        print("No turn in progress.")
+        return provider, False
+
+    if verb.lower() in ("/history", "/clear", "/new"):
+        try:
+            if verb.lower() == "/history":
+                print(session.history_command(argument.split(), messages))
+            elif command in ("/clear", "/new"):
+                if command == "/new":
+                    save_session(messages)
+                    session.fresh()
+                else:
+                    clear_session_file()
+                approval.clear_session_allows()
+                messages.clear()
+                print("[Session] Starting fresh.")
+            else:
+                print(f"Usage: {verb}")
+        except (ValueError, OSError) as exc:
+            print(f"[Session] {exc}")
+        return provider, False
+
+    if verb.lower() in ("/undo", "/checkpoints"):
+        try:
+            if verb.lower() == "/checkpoints" or argument.strip().lower() == "list":
+                print(checkpoints.format_list())
+            elif argument.strip().lower() in ("", "--force"):
+                print(checkpoints.undo(force=argument.strip().lower() == "--force"))
+            else:
+                print("Usage: /undo [list|--force]")
+        except (OSError, ValueError) as exc:
+            print(f"[Undo] {exc}")
+        return provider, False
+
+    if user_input.split(maxsplit=1)[0].lower() == "/compact":
+        print(_compact_command(messages, provider, user_input.split()[1:]))
+        return provider, False
+
+    if verb.lower() == "/models":
+        _handle_models(argument, provider)
+        return provider, False
+
+    if command == "/model" or command.startswith("/model "):
+        parts = user_input.split(maxsplit=1)
+        _handle_model(parts[1].strip() if len(parts) > 1 else "", provider)
+        return provider, False
+
+    if command == "/provider" or command.startswith("/provider ") or command == "/providers":
+        parts = user_input.split(maxsplit=1)
+        provider = _handle_provider(
+            parts[1].strip() if len(parts) > 1 else "", provider
+        )
+        return provider, False
+
+    if command.startswith("/"):
+        print(f"Unknown command '{user_input}'. Type /help.")
+        return provider, False
+    return provider, False
+
+
+def _run_sync_repl(messages, provider, switcher):
+    """Synchronous REPL used for non-TTY stdin (pipes, scripts, tests)."""
+    while True:
+        try:
+            user_input = prompt_input.read_input("\nYou: ").strip()
+        except (KeyboardInterrupt, EOFError):
+            approval.clear_session_allows()
+            print("\nExiting agent harness. Goodbye!")
+            break
+
+        if not user_input:
+            continue
+
+        if user_input.split(maxsplit=1)[0].lower() == "/steer":
+            steer_parts = user_input.split(maxsplit=1)
+            if len(steer_parts) < 2 or not steer_parts[1].strip():
+                print("Usage: /steer <prompt>")
+                continue
+            user_input = steer_parts[1].strip()
+
+        command = user_input.lower()
+        if command in ("exit", "quit"):
+            approval.clear_session_allows()
+            print("\nShutting down agent harness. See you later!")
+            break
+
+        if user_input.startswith("/"):
+            provider, should_exit = _handle_slash_command(
+                user_input, provider, messages, switcher
+            )
+            if should_exit:
+                approval.clear_session_allows()
+                print("\nShutting down agent harness. See you later!")
+                break
+            continue
+
+        print("\nAgent is thinking...")
+
+        previous = messages.copy()
+        try:
+            response = run_agent(user_input, messages, provider=provider)
+        except KeyboardInterrupt:
+            messages[:] = previous
+            context_view.reset()
+            print("\n[Interrupted]")
+            continue
+        except AgentError as exc:
+            if messages and (messages[-1].get("role") != "assistant" or messages[-1].get("tool_calls")):
+                messages[:] = previous
+            # The turn did not finish; do not print an error as if it were the answer.
+            print(f"\n[Agent Error] {exc}")
+            continue
+        except Exception as exc:
+            messages[:] = previous
+            print(f"\n[Harness Error] {exc}")
+            continue
+        finally:
+            try:
+                save_session(messages)
+            except OSError as exc:
+                print(f"\n[Session Warning] Could not save conversation: {exc}")
+
+        print(f"\nAgent:\n{response}")
+    return provider
+
+
+async def _interactive_loop(runtime):
+    await runtime.start()
+    try:
+        while True:
+            approval_prompt = runtime.approval_prompt()
+            if approval_prompt is None:
+                prompt_text = "\nYou: "
+            else:
+                prompt_text = "\n" + approval_prompt.rstrip() + " "
+            try:
+                line = await prompt_input.read_input_async(prompt_text)
+            except EOFError:
+                if runtime.is_busy:
+                    runtime.cancel_active()
+                print("\nExiting agent harness. Goodbye!")
+                break
+            except KeyboardInterrupt:
+                if runtime.is_busy:
+                    runtime.cancel_active()
+                    await asyncio.sleep(0)
+                    continue
+                print("\nExiting agent harness. Goodbye!")
+                break
+            if runtime.pending_approval is not None:
+                runtime.process_line(line.strip())
+                continue
+            text = line.strip()
+            if not text:
+                continue
+            if text.lower() in ("exit", "quit"):
+                if runtime.is_busy:
+                    print(BUSY_MESSAGE)
+                    continue
+                print("\nShutting down agent harness. See you later!")
+                break
+            runtime.process_line(text)
+    finally:
+        if runtime.is_busy:
+            runtime.cancel_active()
+        try:
+            await asyncio.wait_for(runtime.wait_idle(), timeout=5)
+        except Exception:
+            pass
+        await runtime.stop()
+
+
+def _run_interactive_repl(messages, provider, switcher):
+    """Asyncio + prompt_toolkit REPL used for interactive TTY sessions."""
+    from prompt_toolkit.patch_stdout import patch_stdout
+
+    renderer = EventRenderer(output=print)
+    holder = {}
+
+    def route(line):
+        active_runtime = holder["runtime"]
+        new_provider, should_exit = _handle_slash_command(
+            line, active_runtime.provider, messages, switcher
+        )
+        active_runtime.provider = new_provider
+        if should_exit:
+            raise SystemExit(0)
+
+    runtime = Runtime(
+        messages,
+        provider,
+        command_router=route,
+        help_text=HELP,
+        on_event=renderer,
+    )
+    holder["runtime"] = runtime
+    with patch_stdout():
+        asyncio.run(_interactive_loop(runtime))
+
+
 def main():
     parser = argparse.ArgumentParser(description="pyharn — workspace-oriented Python agent")
     parser.add_argument(
@@ -383,120 +631,16 @@ def main():
     print(f"Provider: {endpoint.label} ({endpoint.name}) | {providers.redact_url(endpoint.base_url)}")
     print(f"Auth: {key_source} | model: {active_model}")
     print(f"Budget: {_budget_line(provider)} | history: {history}")
+    print(f"Execution: {sandbox.sandbox_label()}")
     print("Type /help for commands, or 'exit' / 'quit' to close.")
     print("==================================================\n")
 
-    while True:
-        try:
-            user_input = prompt_input.read_input("\nYou: ").strip()
-        except (KeyboardInterrupt, EOFError):
-            print("\nExiting agent harness. Goodbye!")
-            break
+    if sys.stdin.isatty():
+        _run_interactive_repl(messages, provider, switcher)
+    else:
+        provider = _run_sync_repl(messages, provider, switcher)
 
-        if not user_input:
-            continue
-
-        command = user_input.lower()
-        parts = user_input.split(maxsplit=1)
-        verb = parts[0]
-        argument = parts[1] if len(parts) == 2 else ""
-        if verb.lower() == "/cd":
-            print(switcher.switch(argument.strip(), messages))
-            continue
-        if verb.lower() in ("/mem", "/context"):
-            try:
-                if verb.lower() == "/mem":
-                    print(memory.memory_command(argument))
-                elif not argument:
-                    schemas = agent.get_tooling()[0] if context_view.request is None else []
-                    print(context_view.describe(agent.SYSTEM_PROMPT, repo_context.rules, schemas,
-                                                messages, provider, models.active(provider)))
-                elif argument.split(maxsplit=1)[0] == "save":
-                    print(context_view.save(argument.partition(" ")[2].strip() or None))
-                else:
-                    print("Usage: /context [save [PATH]]")
-            except (OSError, ValueError) as exc:
-                print(f"{verb}: {exc}")
-            continue
-
-        if command in ("exit", "quit"):
-            print("\nShutting down agent harness. See you later!")
-            break
-
-        if command == "/help":
-            print(HELP)
-            continue
-
-        if verb.lower() in ("/history", "/clear", "/new"):
-            try:
-                if verb.lower() == "/history":
-                    print(session.history_command(argument.split(), messages))
-                elif command in ("/clear", "/new"):
-                    if command == "/new":
-                        save_session(messages)
-                        session.fresh()
-                    else:
-                        clear_session_file()
-                    messages.clear()
-                    print("[Session] Starting fresh.")
-                else:
-                    print(f"Usage: {verb}")
-            except (ValueError, OSError) as exc:
-                print(f"[Session] {exc}")
-            continue
-
-        if user_input.split(maxsplit=1)[0].lower() == "/compact":
-            print(_compact_command(messages, provider, user_input.split()[1:]))
-            continue
-
-        if verb.lower() == "/models":
-            _handle_models(argument, provider)
-            continue
-
-        if command == "/model" or command.startswith("/model "):
-            parts = user_input.split(maxsplit=1)
-            _handle_model(parts[1].strip() if len(parts) > 1 else "", provider)
-            continue
-
-        if command == "/provider" or command.startswith("/provider ") or command == "/providers":
-            parts = user_input.split(maxsplit=1)
-            provider = _handle_provider(
-                parts[1].strip() if len(parts) > 1 else "", provider
-            )
-            continue
-
-        if command.startswith("/"):
-            print(f"Unknown command '{user_input}'. Type /help.")
-            continue
-
-        print("\nAgent is thinking...")
-
-        previous = messages.copy()
-        try:
-            response = run_agent(user_input, messages, provider=provider)
-        except KeyboardInterrupt:
-            messages[:] = previous
-            context_view.reset()
-            print("\n[Interrupted]")
-            continue
-        except AgentError as exc:
-            if messages and (messages[-1].get("role") != "assistant" or messages[-1].get("tool_calls")):
-                messages[:] = previous
-            # The turn did not finish; do not print an error as if it were the answer.
-            print(f"\n[Agent Error] {exc}")
-            continue
-        except Exception as exc:
-            messages[:] = previous
-            print(f"\n[Harness Error] {exc}")
-            continue
-        finally:
-            try:
-                save_session(messages)
-            except OSError as exc:
-                print(f"\n[Session Warning] Could not save conversation: {exc}")
-
-        print(f"\nAgent:\n{response}")
-
+    approval.clear_session_allows()
     try:
         save_session(messages)
     except OSError as exc:

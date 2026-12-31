@@ -111,7 +111,27 @@ class RetryPolicyTestCase(unittest.TestCase):
     def test_retry_after_date_and_request_window(self):
         with mock.patch.object(agent.time, "time", return_value=100):
             self.assertEqual(agent._retry_after_seconds({"Retry-After": "Thu, 01 Jan 1970 00:02:00 GMT"}, 1), 20)
-        self.assertEqual(agent._retry_after_seconds({"x-ratelimit-reset-requests": "1m2.4s"}, 1), 62.4)
+        self.assertEqual(agent._retry_after_seconds({"x-ratelimit-reset-requests": "1m2.4s"}, 1), 60)
+        self.assertEqual(agent._retry_after_seconds({"Retry-After": "3600"}, 1), 60)
+
+    def test_tool_call_field_errors_do_not_retry_without_tools(self):
+        for message in ("invalid thought_signature in tool_calls[0]", "invalid schema for tool_calls"):
+            with self.subTest(message=message), self.assertRaises(FakeHTTPError):
+                self._run([FakeHTTPError(400, message=message)])
+
+    def test_budget_exceeded_names_provider_default(self):
+        self.budget.max_output_tokens = None
+        with mock.patch.object(config, "AUTO_COMPACT", False), mock.patch.object(
+            agent, "_prepare_payload", return_value=([], 25_000, False, False)
+        ), self.assertRaisesRegex(agent.BudgetExceeded, "max output provider default"):
+            agent._request_completion(FakeClient([]), "test", "model", "system", [], [], self.budget)
+
+    def test_configured_fifth_transient_retry(self):
+        _, client, sleeper, _, _ = self._run(
+            [FakeHTTPError(503)] * 5 + [raw_response(self.response)], max_retries=5
+        )
+        self.assertEqual(client.calls, 6)
+        self.assertEqual(sleeper.call_count, 5)
 
     def test_a_second_413_is_not_retried_forever(self):
         with self.assertRaisesRegex(RuntimeError, "after one compaction"):
@@ -198,7 +218,7 @@ class RetryPolicyTestCase(unittest.TestCase):
         error = FakeHTTPError(429, {"Retry-After": "90"})
         _, client, sleeper, _, _ = self._run([error] * retries + [raw_response(self.response)])
         self.assertEqual(client.calls, retries + 1)
-        self.assertEqual(sleeper.call_args_list, [mock.call(90)] * retries)
+        self.assertEqual(sleeper.call_args_list, [mock.call(60)] * retries)
         with self.assertRaisesRegex(RuntimeError, f"{retries} retries"):
             self._run([error] * (retries + 1))
 

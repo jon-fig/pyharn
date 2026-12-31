@@ -17,7 +17,11 @@ and tool calls against one OpenAI-compatible endpoint.
 | Module | Responsibility |
 |---|---|
 | `src/main.py` | CLI entry point, REPL, slash commands, session persistence calls |
-| `src/agent.py` | The agentic loop: system prompt, request lifecycle, retries, tool-call parsing and dispatch |
+| `src/runtime.py` | Asyncio interactive controller: one worker-thread turn, event queue, FIFO prompt queue, foreground approval bridge and session save |
+| `src/events.py` | Typed frozen event dataclasses (`.to_dict()` JSON wire format) shared by the agent and runtime |
+| `src/agent.py` | Slim turn orchestrator: static prompt, tool dispatch, gates, iteration loop and public API re-exports |
+| `src/tool_parsing.py` | Native/JSON/MiniMax tool-call parsing, message/argument normalization and path validation |
+| `src/provider_calls.py` | Payload preparation, no-tools flattening, timeout/retry loop and usage recording |
 | `src/llm_client.py` | OpenAI-compatible client factory (`max_retries=0`) and `GET /models` discovery |
 | `src/providers.py` | Provider registry: turns a provider name into base URL + API key + model |
 | `src/model_catalog.py` | Cached `models.dev` metadata with 24h TTL and offline fallback |
@@ -28,10 +32,13 @@ and tool calls against one OpenAI-compatible endpoint.
 | `src/usage_report.py` | Normalises provider-reported token usage into one `TokenUsage` value |
 | `src/mcp_client.py` | Stdio MCP bridge: spawns the server, exposes tools, truncates output |
 | `src/environment.py` | `python_environment_info` diagnostic and approval-gated `install_package` |
-| `src/approval.py` | The yes/no gate used by package installation |
+| `src/approval.py` | Unified `ask`/`allow`/`deny` gate with session allows and no `readline` import |
+| `src/command_runner.py` | Workspace-scoped `run_command`: bounded cwd, JSON result, timeout/group cleanup |
+| `src/sandbox.py` | Optional bubblewrap restricted executor with fail-closed probing |
+| `src/checkpoints.py` | Per-turn file snapshots under `<state>/checkpoints/` for `/undo` |
 | `src/memory.py` | Capped, atomic writer for `<state>/memory.md` and `/mem` helper |
 | `src/repo_tools.py` | Bounded native `glob`, `grep`, ranged `read_file`, `apply_patch`, read-only Git tools |
-| `src/native_tools.py` | Provider schemas and dispatch table for native repository/state tools |
+| `src/native_tools.py` | Provider schemas and dispatch table for native repository/state/command tools |
 | `src/repo_context.py` | Loads capped root `AGENTS.md` for the active workspace |
 | `src/context_view.py` | `/context` block estimates, reported usage and redacted request dump |
 | `src/workspace.py` | Validates and performs live `/cd` workspace transitions |
@@ -44,38 +51,82 @@ and tool calls against one OpenAI-compatible endpoint.
 1. **Startup** — `main.py` parses CLI flags, disables session persistence for
    `--no-session`, refuses a global interpreter, resolves the provider
    (`--provider` or `LLM_PROVIDER`), optionally switches the model, starts fresh or resumes an explicitly selected chat and prints the workspace/connection/budget summary.
-2. **User turn** — the REPL calls `run_agent(prompt, messages, provider)`.
+2. **User turn** — interactive TTY runs go through `src/runtime.py`, which executes
+   `run_agent(prompt, messages, provider, on_event=..., cancel_event=..., approval_handler=...)`
+   in a worker thread while the foreground loop keeps accepting input. Non-TTY
+   stdin keeps the synchronous REPL fallback. Streamed turns emit `text_delta`,
+   `thinking_delta`/`thinking_done` and `usage_updated`; tool calls emit
+   `tool_requested`/`tool_started`/`tool_completed`; retries and limits emit
+   `status`. Cancellation rolls history back to the pre-turn state.
 3. **Prompt assembly** — the new user message is appended to the history and the
    system prompt is built: a short static block plus root `AGENTS.md`,
    capped and placed after the static text so the
    cacheable prefix stays byte-identical across iterations. The server's Python
    session is reset so state cannot leak between turns.
-4. **Request preparation** (`src/budget.py`, `src/models.py`) — the complete
+4. **Request preparation** (`src/budget.py`, `src/models.py`, `src/provider_calls.py`) — the complete
    request (system prompt + tool schemas + history) is measured with a
    model-aware tokenizer. Automatic compaction runs first if the measured request
    is over the known-window threshold (or an explicit absolute threshold).
    Under threshold the normal tools-enabled payload is replayed verbatim.
-5. **Provider call** (`src/agent.py`) — no local rate-limit guard or minute
-   pacing. Context overflow compacts once; 429 and transient failures back off
-   reactively using provider headers. Usage is recorded and the chars/token
-   calibration is updated.
+5. **Provider call** (`src/provider_calls.py`) — no local rate-limit guard or
+   minute pacing. Context overflow compacts once; 429 and transient failures
+   back off reactively using provider headers. Usage is recorded and the
+   chars/token calibration is updated.
 7. **Response handling** — native `tool_calls` are executed; otherwise two text
    protocols are parsed as a fallback (a bare JSON object, and the MiniMax
    XML-ish serialization with its token noise). Arguments are validated against
    the advertised schema, path arguments are normalised and checked, and results
    are appended as `role:"tool"` messages.
 8. **Tool execution** — MCP tools go through the stdio bridge
-   (`src/mcp_client.py`); native repo tools, memory and `python_environment_info` are handled
-   in-process by the harness; `install_package` is intercepted and routed through
-   the approval gate, then installed with `uv pip install` into the active
-   interpreter. Duplicate calls re-execute by default (opt-in dedup) and a
-   per-turn execution cap bounds how many run.
+   (`src/mcp_client.py`); native repo tools, `run_command`, memory and
+   `python_environment_info` are handled in-process. Unified approval gates in
+   dispatch cover `file_write`, `shell`, `package_install`, `network` and
+   `external_mcp`; session allows live in memory and clear on `/new`, `/clear`,
+   `/cd` and exit. Before the first file mutation in a turn, checkpoints snapshot
+   only the affected files under `<state>/checkpoints/`. Duplicate calls
+   re-execute by default (opt-in dedup) and a per-turn execution cap bounds how
+   many run.
 9. **Loop and answer** — the loop repeats until the model returns text with no
-   tool calls, or the final iteration is reached. The last iteration runs
-   without tools and with an appended note telling the model to summarise.
-   Truncated answers get a visible marker; a truncated tool call is never
-   executed and the turn fails loudly (`AgentError`) rather than saving a fake
-   answer as history.
+   tool calls, or the iteration or tool-call cap is reached. The forced final
+   turn runs without tools and with an appended note requiring an honest report
+   of what completed, what remains undone, and that no further edits ran. A CLI
+   notice names the reached limit. Truncated answers get a visible marker; a
+   truncated tool call is never executed and the turn fails loudly (`AgentError`)
+   rather than saving a fake answer as history.
+
+## Event-driven runtime and streaming
+
+Every turn emits typed events from `src/events.py` (`turn_started`, `thinking_*`,
+`text_delta`, `tool_*`, `approval_*`, `usage_updated`, `status`, `prompt_queued`,
+`queue_updated`, `turn_completed`, `turn_error`). The runtime runs at most one
+turn at a time in a worker thread via `asyncio.to_thread`; worker events cross to
+the foreground loop through an `asyncio.Queue` using `loop.call_soon_threadsafe`.
+
+- **Prompt queue** — normal text submitted while a turn runs is appended FIFO and
+  runs automatically when the active turn finishes. `/queue` lists pending
+  prompts, `/queue clear` empties them, `/cancel` (alias `/stop`) stops the active
+  turn immediately, and `/steer <prompt>` cancels the active turn and puts
+  `<prompt>` at the front of the queue. `/help` stays available.
+- **Guarded commands** — `/new`, `/clear`, `/cd`, `/history <id|delete>`, `/undo`,
+  `/compact`, `/provider`, `/model` and `/models refresh` refuse while busy with
+  `Turn in progress — wait or run /cancel first.` so they never race in-flight
+  messages, checkpoints or session files.
+- **Approvals** — the worker never reads stdin. `approval.check` routes to the
+turn-scoped handler bound on the worker thread; the foreground displays the exact
+  action and collects `[y]es once / [s]ession allow / [n]o (deny)`. EOF, empty
+  input or cancelling during approval denies the action; `/cancel` during an
+  approval prompt denies and cancels cleanly.
+- **Session saves** — `<state>/sessions/<id>.json` is saved on the foreground loop
+  after a turn completes, errors or cancels, never concurrently from the worker.
+- **Streaming** — `LLM_STREAM=1` assembles chunked text and `delta.tool_calls`
+  (preserving `extra_content` such as Gemini `thought_signature`) into the same
+  response shape as non-streaming. `stream_options` and optional provider thinking
+  fields (`THINKING_REQUEST=auto`) each have a one-shot HTTP 400 fallback.
+  Reasoning fields (`reasoning_content`, `reasoning`, `thought`) go only to the
+  event stream and are never stored or replayed in conversation history;
+  `SHOW_THINKING=0` hides them. A cancelled stream/retry closes immediately and
+  never retries; `run_command` polls its child process group and terminates it on
+  cancel.
 
 ## Workspace switching and context visibility
 
@@ -126,6 +177,7 @@ flowchart TD
 | `<state>/memory.bak` | Previous memory | `src/memory.py` |
 | `<state>/memory.md` | Workspace notes retrieved on demand | `src/memory.py` |
 | `<state>/context.json` | Optional default `/context save` redacted request dump | `src/context_view.py` |
+| `<state>/checkpoints/<id>/` | Turn manifest, backup bytes and post-edit hashes for `/undo` (bounded) | `src/checkpoints.py` |
 
 All state files are written atomically (temp file + `os.replace`), and every
 best-effort writer treats a read-only or missing state directory as
@@ -141,11 +193,12 @@ non-fatal.
   `src/model_catalog.py` decide whether a request fits the model's context
   window; `src/usage.py` only records what was used locally. Rate limits stay
   with the provider and are handled reactively through HTTP 429 responses.
-- **Harness state vs. agent files.** Memory and conversation history live outside
-  the workspace; `save_memory` is an in-process compatibility alias for
-  `memory_save`. This separation avoids repository pollution and keeps file tools
-  from reaching harness state; it does not restrict arbitrary Python's host
-  filesystem access.
+- **Harness state vs. agent files.** Memory, conversation history and
+  checkpoints live outside the workspace; `save_memory` is an in-process
+  compatibility alias for `memory_save`. This separation avoids repository
+  pollution and keeps file tools from reaching harness state; it does not
+  restrict arbitrary Python's host filesystem access. Undo never runs blind
+  `git checkout`, `git restore` or `git reset --hard`.
 - **Stable prompt prefix.** The static system prompt never depends on workspace
   contents. Capped `AGENTS.md` content is appended after it and loaded once per
   activation, keeping the cacheable prefix byte-identical across workspaces.

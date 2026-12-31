@@ -64,7 +64,7 @@ ratio.
 ## Tool-output truncation
 
 `src/mcp_client.py` is the single point where tool output enters history. Output
-longer than `TOOL_OUTPUT_MAX_CHARS` (default 4,000 **characters**) is
+longer than `TOOL_OUTPUT_MAX_CHARS` (default 32,000 **characters**) is
 middle-truncated: the head (column names, top of output) and the tail
 (traceback, last rows) are kept, the middle is dropped, and the notice names how
 many characters were omitted. A truncated JSON document is explicitly marked as
@@ -77,7 +77,7 @@ omitted-result count, grep excerpts clip long lines at 200 characters, ranged
 `read_file` reports whether output was clipped and the next `start_line`, and
 `git_diff` tells the model to narrow by `path`.
 
-Characters and tokens are different units: 4,000 characters is roughly 1,000
+Characters and tokens are different units: 32,000 characters is roughly 8,000
 tokens of English prose, fewer for code/JSON, more for non-Latin scripts. The
 character cap is applied where output is produced; the token cost is only known
 as part of the request estimate.
@@ -139,9 +139,9 @@ Before the request is sent:
 - Context-length rejection (including HTTP 413): shorten tool history once and
   retry once, even with proactive compaction disabled. A second overflow fails.
 - HTTP 429: at most three attempts, honoring `Retry-After` or reset durations.
-- HTTP 500/502/503/504 and connection/timeouts: at most five attempts, with
+- HTTP 500/502/503/504 and connection/timeouts: `LLM_MAX_RETRIES` retries (five attempts by default), with
   exponential backoff (1 second doubling plus jitter, capped at 20 seconds) or
-  the provider's `Retry-After`. Ctrl-C stops immediately. Ordinary client errors
+  the provider's `Retry-After`. Provider wait hints, including 429 resets, are capped at 60 seconds. Ctrl-C stops immediately. Ordinary client errors
   propagate; a rejected tool transcript gets one flattened plain-text fallback.
 - The OpenAI SDK has a numeric timeout (`LLM_TIMEOUT`, default 60 seconds) and
   `max_retries=0`; pyharn owns the retries.
@@ -153,11 +153,15 @@ Before the request is sent:
 - `finish_reason=length` while composing a tool call: the call is **not**
   executed (half a `write_file` body would replace a good file) and the turn
   reports the problem.
-- `MAX_ITERATIONS` (default 8) caps model calls per user turn;
-  `MAX_TOOL_CALLS_PER_TURN` (default 20) separately caps tool executions, since
+- `MAX_ITERATIONS` (default 25) caps model calls per user turn;
+  `MAX_TOOL_CALLS_PER_TURN` (default 40) separately caps tool executions, since
   one model call can request many.
-- The final iteration runs without tools and gets an appended note telling the
-  model to summarise what it completed and what is left.
+- Reaching either cap forces a final no-tools response with an appended note
+  requiring an honest report of what completed vs. what remains undone, stating
+  that no further tools execute and never claiming a file was modified unless a
+  write/patch succeeded. A CLI notice names the reached limit.
+- `TOOL_OUTPUT_MAX_CHARS` defaults to 32,000 so normal source files and READMEs
+  can be read in one call without artificial chunking.
 
 ## Daily usage accounting
 

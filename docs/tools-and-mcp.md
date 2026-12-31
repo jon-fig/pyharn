@@ -1,8 +1,9 @@
 # pyharn tools and MCP
 
-**Execution is workspace-oriented, not sandboxed.** Trusted/local execution
+**Execution is workspace-oriented.** Trusted/local execution (the default)
 uses the host user's filesystem and network permissions. Workspace path checks
-constrain file tools, not arbitrary Python.
+constrain file tools, not arbitrary Python. Optional `EXEC_SANDBOX_MODE=restricted`
+wraps `run_command` in bubblewrap and fails closed when unavailable.
 
 The selected workspace comes from `--workspace PATH` / `-C PATH`, otherwise
 cwd (or the lazy `workspace/` fallback inside the source checkout). Harness
@@ -86,7 +87,8 @@ presentation:
 | `glob` | Native ignore-aware file discovery; sorted relative paths, `path` (empty means `.`), `max_results` (default 200, capped 1,000), `include_ignored` (default false), output-char cap and truncation notice |
 | `grep` | Native regex search with `path` (empty means `.`), `file_glob`, `case_sensitive`, `max_results` (default 100, capped 1,000), `include_ignored` (default false), 200-char line excerpts and truncation count |
 | `read_file` | Native numbered UTF-8 read with inclusive 1-based `start_line`/`end_line`; rejects binary/null/invalid-UTF-8 files |
-| `apply_patch` | Native strict preimage editor for one file (`create`/`update`/`delete`) with atomic replacement and structured JSON result/error |
+| `apply_patch` | Native strict preimage editor for one file (`create`/`update`/`delete`) with atomic replacement and structured JSON result/error; approval-gated (`file_write`) and checkpointed |
+| `run_command` | Native workspace-scoped command runner: `command` via `/bin/sh -c` or `argv` directly, optional workspace-relative `cwd` and bounded `timeout`; structured JSON result and process-group cleanup; approval-gated (`shell`) |
 | `git_status` / `git_diff` | Native read-only Git inspection; `git_diff(path, staged)` supports path filtering and index mode |
 | `memory_read` / `memory_save` | Native on-demand access to external workspace notes (`save_memory` remains a callable compatibility alias) |
 | `python_environment_info` | Harness tool: interpreter, version, virtualenv, cwd, workspace, key package versions |
@@ -129,6 +131,16 @@ call edits one file via temp file + atomic replace (create is exclusive); a
 failed preimage or validation returns a JSON `{"error": ...}` without writing,
 and success returns `{"path","op","added","removed"}`.
 
+`run_command(command=..., argv=..., cwd=".", timeout=...)` executes in its own
+process group with `start_new_session=True`, returns JSON with `stdout`,
+`stderr`, `exit_code`, `cwd`, `duration_ms`, `timed_out` and `truncated`, and
+terminates the whole process group (`SIGTERM`, then `SIGKILL`) on timeout or
+`KeyboardInterrupt`. `cwd` must resolve inside the workspace; escapes and
+symlink escapes are rejected. Output fields are capped by
+`TOOL_OUTPUT_MAX_CHARS`. Shell details (exact command/argv, resolved cwd and
+`sandbox: off (trusted)` or `sandbox: bwrap (restricted)`) are shown in the
+approval prompt.
+
 `git_status()` and `git_diff(path=None, staged=False)` run `git` with
 `cwd=config.WORKSPACE_DIR`, `--no-optional-locks`, `--literal-pathspecs`, explicit
 `--` before path arguments and a 10-second timeout. They never use a shell.
@@ -166,6 +178,36 @@ installed once is importable from everywhere, and
 `python_environment_info` verifies it by running code through the server rather
 than by the harness guessing.
 
+## Approvals and /undo
+
+A single permission gate in `src/approval.py` runs in tool dispatch for
+`file_write`, `shell`, `package_install`, `network` and `external_mcp`. Each
+mode is `ask` (default), `allow` or `deny`. Headless runs deny `ask` categories.
+Interactive prompts show exact details and accept `[y]es once`,
+`[s]ession allow` or `[n]o (deny)` (empty/EOF denies). Session allows clear on
+`/new`, `/clear`, `/cd` and exit. `MCP_INSTALL_APPROVAL=ask|deny` remains a
+legacy alias for `package_install`. `src/approval.py` no longer imports
+`readline`; it uses `src/prompt_input.py` on a terminal.
+
+Before the first `write_file`/`apply_patch` mutation in a turn,
+`src/checkpoints.py` creates a checkpoint under `<state>/checkpoints/` with the
+prompt label, repo root, initial `git status --porcelain=v1 -z` metadata, and
+per-mutated-file pre-edit bytes/mode/existence plus post-edit SHA-256. `/undo`
+restores the latest checkpoint's modified files and removes files it created,
+refusing to overwrite a file whose current hash differs from the checkpoint
+(`/undo --force` overrides). `/undo list` (`/checkpoints`) lists saved
+checkpoints. Undo never runs blind Git restore/reset commands, works in non-Git
+directories the same way, and notes when `run_command` ran during the turn
+because arbitrary shell side effects are not automatically rolled back.
+
+Restricted `run_command` mode builds `bwrap --ro-bind / / --bind <workspace>
+<workspace> --dev /dev --proc /proc --tmpfs /tmp --clearenv ... --unshare-pid
+--unshare-ipc --die-with-parent --chdir <cwd> [--unshare-net] -- <command>` and
+probes `bwrap --ro-bind / / --unshare-pid -- true` once per process. `bwrap`
+absence or disabled unprivileged user namespaces fail closed with an actionable
+error; there is no silent fallback to host execution. `MCP_SANDBOX_COMMAND` /
+`MCP_SANDBOX_ARGS` keep working unchanged.
+
 ## Tool-call parsing and validation
 
 Before any call reaches the server:
@@ -200,17 +242,19 @@ intercepted in the dispatch path and routed through `src/environment.py`, which:
    operator such as `==`, `>=` or `~=`; URLs, local paths, extras and command
    flags are rejected);
 2. refuses to target a global interpreter;
-3. asks the person at the terminal (`src/approval.py`), showing the package and
-   the target interpreter. Anything but an explicit `y`/`yes` is a no; a session
-   without an interactive terminal denies by default;
+3. asks through the unified `package_install` gate (`src/approval.py`), showing
+   the package, target interpreter and that the install is outside `uv.lock`.
+   Interactive answers are `[y]es once`, `[s]ession allow` or `[n]o (deny)`;
+   anything else, empty input or EOF denies. A session without an interactive
+   terminal denies `ask` by default;
 4. invokes `uv pip install --python <active-interpreter> <requirement>` directly
    (without a shell) into the environment that runs agent code. This one-off
    install is outside `uv.lock`; a later `uv sync` may remove it. Put durable
    project dependencies in `pyproject.toml` and update the lock instead;
 5. verifies the import with that same interpreter.
 
-`MCP_INSTALL_APPROVAL` controls step 3: `ask` (default) prompts on the terminal;
-`deny` refuses every request without prompting. Upgrades are refused on purpose
+`APPROVAL_PACKAGE_INSTALL` controls step 3 (`ask` default, `allow` or `deny`);
+legacy `MCP_INSTALL_APPROVAL=ask|deny` remains accepted. Upgrades are refused on purpose
 (the tool's separate `upgrade` option is rejected). To make the approved
 request reproducible, prefer `name==version`; version ranges are accepted but
 can resolve to a newer release. `UV_COMMAND` selects the uv executable (default

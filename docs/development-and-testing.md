@@ -68,14 +68,33 @@ The equivalent direct interpreter commands are
 Run one test module with
 `uv run --locked python -m unittest discover -s tests -p 'test_budgets.py' -v`.
 
+## Module split
+
+`src/agent.py` is the slim turn orchestrator (static prompt, dispatch, gates,
+iteration loop and public API re-exports). Tool-call parsing and argument/message
+normalization live in `src/tool_parsing.py`; payload preparation, no-tools
+flattening, retry policy, streaming assembly and usage recording live in
+`src/provider_calls.py`. Existing `agent.*` imports keep working through thin
+re-exports. Approval lives in `src/approval.py` (no `readline`), commands in
+`src/command_runner.py`, optional isolation in `src/sandbox.py`, and undo
+snapshots in `src/checkpoints.py`. `src/events.py` defines the typed JSON event
+schema; `src/runtime.py` runs the interactive asyncio controller (worker-thread
+turn, foreground event queue, FIFO prompt queue, approval bridge, foreground
+session saves) and the compact TTY renderer.
+
 ## Test organization
 
 | File | Covers |
 |---|---|
-| `tests/test_agent_limits.py` | Iteration limits, per-turn tool-call cap, duplicate-call handling |
+| `tests/test_agent_limits.py` | Iteration limits, per-turn tool-call cap, duplicate-call handling, honest final no-tools notice/prompt |
+| `tests/test_approval.py` | Unified ask/allow/deny policy, prompts, session scope, legacy install alias, headless deny |
 | `tests/test_argument_validation.py` | Harness-side argument validation and workspace path errors |
+| `tests/test_checkpoints.py` | Per-turn file snapshots, Git/non-Git undo, hash refusal, `run_command` side-effect note, list/bounds |
+| `tests/test_command_runner.py` | `run_command` cwd containment, command/argv execution, JSON result, truncation, approval gate, timeout/KeyboardInterrupt process-group cleanup |
 | `tests/test_budgets.py` | Catalog-backed context budgets and explicit environment overrides |
 | `tests/test_calibration.py` | Chars/token calibration learning and clamping |
+| `tests/test_cancellation.py` | Stream/retry cancellation (`TurnCancelled`), child process-group termination, agent history rollback |
+| `tests/test_events.py` | Typed event schema JSON serialization and frozen dataclasses |
 | `tests/test_compaction.py` | Auto-compaction eligibility, thresholds, targets, preservation rules, idempotency, unreachable targets |
 | `tests/test_config_defaults.py` | Configuration defaults checked against `.env.example` |
 | `tests/test_environment_tools.py` | `python_environment_info`, requirement parsing, import-name resolution, install approval flow |
@@ -83,7 +102,10 @@ Run one test module with
 | `tests/test_model_catalog.py` | Cached `models.dev` metadata, 24h TTL, offline fallback, aliases, overrides and `/models` output |
 | `tests/test_provider_retries.py` | 413 compaction retry, 429 retry-after waiting, bounded 5xx backoff |
 | `tests/test_provider_compat.py` | Gemini preset/catalog metadata and `extra_content` thought-signature round-tripping |
-| `tests/test_readline_editing.py` | Line-editing import behaviour in the REPL |
+| `tests/test_readline_editing.py` | prompt_toolkit entry, no `readline` imports in `src/`, approval input boundary |
+| `tests/test_runtime.py` | FIFO prompt queue, `/queue`, `/cancel`, `/steer`, busy guards, foreground approval handshake, renderer and non-TTY fallback |
+| `tests/test_streaming.py` | Streamed text/tool deltas, thinking extraction, `SHOW_THINKING`, `stream_options` / thinking 400 fallbacks, length parity, non-stream path |
+| `tests/test_sandbox.py` | bwrap flags/env/network toggle, trusted/restricted labels, fail-closed probes, optional live smoke check |
 | `tests/test_repo_tools.py` | Native glob/grep/read_file/apply_patch/git behavior, ignored-path search, empty path normalization, containment, truncation and failure paths |
 | `tests/test_session_safety.py` | `--no-session` never loads, saves or clears the real session file |
 | `tests/test_runtime_paths.py` | Side-effect-free config import, CLI workspace selection, dev fallback, external state and resolved path guards |
