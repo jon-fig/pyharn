@@ -102,6 +102,23 @@ class ConfigDefaultsTestCase(unittest.TestCase):
             self.assertFalse(config.SHOW_THINKING)
             self.assertEqual(config.THINKING_REQUEST, "auto")
 
+    def test_legacy_boolean_aliases_are_explicit_and_invalid_values_fail_validation(self):
+        errors_before = list(config._CONFIG_ERRORS)
+        try:
+            config._CONFIG_ERRORS.clear()
+            with mock.patch.dict(
+                os.environ,
+                {"THINKING_REQUEST": "on", "AUTO_COMPACT": "auto"},
+            ):
+                self.assertEqual(config._choice("THINKING_REQUEST", "off", ("off", "auto")), "auto")
+                self.assertTrue(config._env_flag("AUTO_COMPACT", True))
+            with mock.patch.dict(os.environ, {"LLM_STREAM": "perhaps"}):
+                self.assertTrue(config._env_flag("LLM_STREAM", True))
+            with self.assertRaisesRegex(ValueError, "LLM_STREAM"):
+                config.validate_config()
+        finally:
+            config._CONFIG_ERRORS[:] = errors_before
+
     def test_documented_streaming_defaults_match_the_code(self):
         text = (config.ROOT_DIR / ".env.example").read_text(encoding="utf-8")
         documented = {}

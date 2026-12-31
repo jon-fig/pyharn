@@ -35,6 +35,12 @@ class FakeStream:
         self.closed = True
 
 
+class ExplodingStream(FakeStream):
+    def __iter__(self):
+        yield chunk(delta=delta(content="partial"))
+        raise ValueError("malformed stream")
+
+
 class FakeClient:
     def __init__(self, outcomes):
         self.outcomes = list(outcomes)
@@ -191,6 +197,14 @@ class StreamingTestCase(unittest.TestCase):
         self.assertEqual(len(usage_events), 1)
         self.assertEqual(usage_events[0].input_tokens, 3)
         self.assertEqual(usage_events[0].total_tokens, 5)
+
+    def test_malformed_stream_is_closed_and_propagated_as_a_turn_error_input(self):
+        stream = ExplodingStream([])
+        client = FakeClient([raw_response(stream)])
+        with self.assertRaisesRegex(ValueError, "malformed stream"):
+            self._request(client)
+        self.assertTrue(stream.closed)
+        self.assertEqual(client.calls, 1)
 
     def test_tool_call_deltas_merge_and_keep_extra_content(self):
         signature = {"google": {"thought_signature": "signed-token=="}}
@@ -407,9 +421,54 @@ class StreamingTestCase(unittest.TestCase):
         )
         self.assertEqual(response.choices[0].message.content, "ok")
         self.assertEqual(client.calls, 2)
-        self.assertIn("extra_body", client.requests[0])
+        self.assertEqual(
+            client.requests[0]["extra_body"],
+            {"google": {"thinking_config": {"include_thoughts": True}}},
+        )
         self.assertNotIn("extra_body", client.requests[1])
-        self.assertTrue(any(e.type == "status" and "thinking" in e.message for e in events))
+        self.assertTrue(any(
+            e.type == "status" and "HTTP 400" in e.message and "retrying without it" in e.message
+            for e in events
+        ))
+
+    def test_thinking_400_sdk_body_falls_back_for_streaming_and_nonstreaming(self):
+        class BadRequestError(Exception):
+            status_code = 400
+            body = {"error": {"message": "Invalid field: thinking_config"}}
+            response = SimpleNamespace(headers={})
+
+            def __str__(self):
+                return "Error code: 400"
+
+        for streaming in (True, False):
+            with self.subTest(streaming=streaming):
+                if streaming:
+                    success = raw_response(FakeStream([
+                        chunk(delta=delta(content="ok")),
+                        chunk(delta=delta(), finish_reason="stop"),
+                    ]))
+                else:
+                    response = SimpleNamespace(
+                        choices=[SimpleNamespace(
+                            message=SimpleNamespace(role="assistant", content="ok"),
+                            finish_reason="stop",
+                        )],
+                        usage=None,
+                    )
+                    success = raw_response(response)
+                client = FakeClient([BadRequestError(), success])
+                result, _, events = self._request(
+                    client, provider="gemini", THINKING_REQUEST="on",
+                    LLM_STREAM=streaming,
+                )
+                self.assertEqual(result.choices[0].message.content, "ok")
+                self.assertEqual(client.calls, 2)
+                self.assertIn("extra_body", client.requests[0])
+                self.assertNotIn("extra_body", client.requests[1])
+                self.assertTrue(any(
+                    event.type == "status" and "thinking_config" in event.message
+                    for event in events
+                ))
 
     def test_thinking_request_auto_only_opts_in_known_providers(self):
         stream = FakeStream(

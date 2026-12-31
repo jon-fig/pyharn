@@ -42,7 +42,17 @@ def _env_flag(name: str, default: bool) -> bool:
     raw = os.getenv(name)
     if raw is None or not raw.strip():
         return default
-    return raw.strip().lower() not in ("0", "false", "no", "off", "disabled")
+    value = raw.strip().lower()
+    if value == "auto":
+        return default
+    if value in ("1", "true", "yes", "on", "enabled"):
+        return True
+    if value in ("0", "false", "no", "off", "disabled"):
+        return False
+    _CONFIG_ERRORS.append(
+        f"{name} must be a boolean (true/false, yes/no, on/off, or 1/0)"
+    )
+    return default
 
 
 def _choice(name: str, default: str, choices: tuple[str, ...], aliases: tuple[str, ...] = ()) -> str:
@@ -55,6 +65,10 @@ def _choice(name: str, default: str, choices: tuple[str, ...], aliases: tuple[st
     if raw is None:
         return default
     value = raw.strip().lower()
+    if name == "THINKING_REQUEST" and value in ("on", "enabled", "yes", "true", "1"):
+        value = "auto"
+    elif name == "THINKING_REQUEST" and value in ("off", "disabled", "no", "false", "0"):
+        value = "off"
     if value not in choices:
         _CONFIG_ERRORS.append(f"{name} must be one of: {', '.join(choices)}; using {default} temporarily")
         return default

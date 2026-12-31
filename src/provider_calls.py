@@ -391,16 +391,16 @@ _THINKING_OPT_INS = {
     "openrouter": {"extra_body": {"reasoning": {"enabled": True}}},
     "gemini": {
         "extra_body": {
-            "extra_body": {
-                "google": {"thinking_config": {"include_thoughts": True}}
-            }
+            "google": {"thinking_config": {"include_thoughts": True}}
         }
     },
 }
 
 
 def _thinking_opt_in(provider: str) -> dict:
-    if str(getattr(config, "THINKING_REQUEST", "off")).strip().lower() != "auto":
+    if str(getattr(config, "THINKING_REQUEST", "off")).strip().lower() not in (
+        "auto", "on", "enabled", "yes", "true", "1"
+    ):
         return {}
     return copy.deepcopy(_THINKING_OPT_INS.get(providers.normalize(provider), {}))
 
@@ -718,7 +718,8 @@ def _request_completion(
                 raise
             status = getattr(exc, "status_code", None)
             headers = getattr(getattr(exc, "response", None), "headers", None) or {}
-            error_text = providers.redact_error(exc).lower()
+            error_detail = providers.redact_error(exc)
+            error_text = error_detail.lower()
 
             overflow = status == 413 or (status in (400, 422) and any(
                 marker in error_text for marker in ("context_length_exceeded", "maximum context length",
@@ -777,16 +778,15 @@ def _request_completion(
                 status == 400
                 and use_thinking_opt_in
                 and not thinking_opt_in_retried
-                and _parameter_rejected(
-                    error_text,
-                    ("thinking", "reasoning", "extra_body", "include_thoughts", "google"),
-                )
             ):
                 thinking_opt_in_retried = True
                 use_thinking_opt_in = False
+                reason = error_detail.replace("\n", " ").strip()
+                if len(reason) > 180:
+                    reason = reason[:177] + "…"
                 _status(
                     on_event,
-                    "[Agent] HTTP 400; retry 1/1 now without the thinking request field.",
+                    f"Provider rejected thinking parameter (HTTP 400: {reason}); retrying without it.",
                     turn_id,
                 )
                 continue
