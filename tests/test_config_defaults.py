@@ -25,10 +25,19 @@ EXPECTED_FLOAT = {
     "AUTO_COMPACT_TARGET": 0.65,
     "MODELS_DEV_TIMEOUT": 8.0,
 }
+EXPECTED_FLAGS = {
+    "LLM_STREAM": True,
+    "SHOW_THINKING": True,
+}
+EXPECTED_CHOICES = {
+    "THINKING_REQUEST": "off",
+}
 
 _TRACKED = (
     tuple(EXPECTED_INT)
     + tuple(EXPECTED_FLOAT)
+    + tuple(EXPECTED_FLAGS)
+    + tuple(EXPECTED_CHOICES)
     + (
         "AUTO_COMPACT",
         "MAX_OUTPUT_TOKENS",
@@ -70,6 +79,39 @@ class ConfigDefaultsTestCase(unittest.TestCase):
         for name, expected in EXPECTED_FLOAT.items():
             with self.subTest(name=name):
                 self.assertEqual(getattr(config, name), expected)
+
+    def test_streaming_thinking_defaults(self):
+        for name, expected in EXPECTED_FLAGS.items():
+            with self.subTest(name=name):
+                self.assertIs(getattr(config, name), expected)
+        for name, expected in EXPECTED_CHOICES.items():
+            with self.subTest(name=name):
+                self.assertEqual(getattr(config, name), expected)
+
+    def test_streaming_thinking_values_are_parsed(self):
+        with mock.patch.dict(
+            os.environ,
+            {
+                "LLM_STREAM": "0",
+                "SHOW_THINKING": "0",
+                "THINKING_REQUEST": "auto",
+            },
+        ):
+            importlib.reload(config)
+            self.assertFalse(config.LLM_STREAM)
+            self.assertFalse(config.SHOW_THINKING)
+            self.assertEqual(config.THINKING_REQUEST, "auto")
+
+    def test_documented_streaming_defaults_match_the_code(self):
+        text = (config.ROOT_DIR / ".env.example").read_text(encoding="utf-8")
+        documented = {}
+        for line in text.splitlines():
+            match = re.fullmatch(r"(?:# )?([A-Z0-9_]+)=(\S+)", line.strip())
+            if match:
+                documented[match.group(1)] = match.group(2)
+        self.assertEqual(documented.get("LLM_STREAM"), "1")
+        self.assertEqual(documented.get("SHOW_THINKING"), "1")
+        self.assertEqual(documented.get("THINKING_REQUEST"), "off")
 
     def test_character_limits_are_separate_from_token_limits(self):
         # A char cap is not a token cap: they are different settings and the

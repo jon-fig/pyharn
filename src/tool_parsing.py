@@ -49,17 +49,26 @@ _MINIMAX_PARAM_RE = re.compile(
 )
 
 
+THINKING_FIELDS = ("reasoning_content", "reasoning", "thought")
+
+
+def _strip_thinking(entry: dict) -> dict:
+    """Drops provider reasoning text so it is never stored or replayed."""
+    return {key: value for key, value in entry.items() if key not in THINKING_FIELDS}
+
+
 def _message_dict(message) -> dict:
     """Normalises an SDK message into the dict shape stored in history.
 
     The last branch covers duck-typed message objects: dropping their tool_calls
     would leave a role:"tool" message answering a call the history does not
-    contain, which the provider rejects.
+    contain, which the provider rejects. Provider reasoning fields are stripped
+    because thinking stays on the event stream, never in the conversation.
     """
     if isinstance(message, dict):
-        return message
+        return _strip_thinking(message)
     if hasattr(message, "model_dump"):
-        return message.model_dump(exclude_none=True)
+        return _strip_thinking(message.model_dump(exclude_none=True))
 
     normalised = {
         "role": getattr(message, "role", "assistant"),

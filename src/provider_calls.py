@@ -7,17 +7,27 @@ behavior for context overflow, 429 and transient failures, and usage recording.
 
 from __future__ import annotations
 
+import copy
 import math
 import random
 import re
 import time
 from email.utils import parsedate_to_datetime
+from types import SimpleNamespace
 
 from openai import APIConnectionError
 
 from src import config, context_view, providers, tokenization, usage
 from src.budget import build_payload, compact_history, maybe_auto_compact
 from src.config import LLM_MAX_RETRIES
+from src.events import (
+    Status,
+    TextDelta,
+    ThinkingDelta,
+    ThinkingDone,
+    TurnCancelled,
+    UsageUpdated,
+)
 from src.tool_parsing import _message_dict
 from src.usage_report import TokenUsage
 
@@ -112,13 +122,321 @@ def _log_usage(
 
 
 def _create_completion(client, **kwargs):
-    """Returns (response, headers); headers provide usage diagnostics when available."""
+    """Returns (response, headers); headers provide usage diagnostics when available.
+
+    For streaming requests the SDK's raw response wrapper still exposes the
+    HTTP headers and ``parse()`` returns the chunk iterator, so one helper covers
+    both streaming and non-streaming calls.
+    """
     completions = client.chat.completions
     raw_client = getattr(completions, "with_raw_response", None)
     if raw_client is None:
         return completions.create(**kwargs), None
     raw = raw_client.create(**kwargs)
     return raw.parse(), getattr(raw, "headers", None)
+
+
+def _field(obj, name, default=None):
+    """Reads ``name`` from a mapping or an SDK object."""
+    if obj is None:
+        return default
+    if isinstance(obj, dict):
+        return obj.get(name, default)
+    return getattr(obj, name, default)
+
+
+def _emit(on_event, event) -> None:
+    if on_event is not None:
+        on_event(event)
+
+
+def _status(on_event, message: str, turn_id: str = "") -> None:
+    if on_event is not None:
+        on_event(Status(message=message, turn_id=turn_id))
+    else:
+        print(message)
+
+
+def _wait_seconds(seconds: float, cancel_event) -> None:
+    """Waits for a retry backoff, waking immediately on cancellation."""
+    if cancel_event is None:
+        time.sleep(seconds)
+        return
+    if cancel_event.wait(seconds):
+        raise TurnCancelled("turn cancelled during retry wait")
+
+
+def _looks_like_stream(response) -> bool:
+    """True for an SDK chunk stream, false for a plain response/mock object."""
+    if response is None or hasattr(response, "choices"):
+        return False
+    return hasattr(response, "__iter__") and not isinstance(
+        response, (str, bytes, bytearray, dict)
+    )
+
+
+def _close_stream(stream) -> None:
+    close = getattr(stream, "close", None)
+    if callable(close):
+        try:
+            close()
+        except Exception:
+            pass
+
+
+_THINKING_FIELDS = ("reasoning_content", "reasoning", "thought")
+
+
+def _thinking_piece(value) -> str:
+    """Reads reasoning text defensively from a string, dict or list."""
+    if isinstance(value, str):
+        return value
+    if isinstance(value, dict):
+        parts = []
+        for key in ("text", "content", "reasoning", "reasoning_content", "thought"):
+            if key in value:
+                part = _thinking_piece(value[key])
+                if part:
+                    parts.append(part)
+        return "".join(parts)
+    if isinstance(value, (list, tuple)):
+        return "".join(_thinking_piece(item) for item in value)
+    return ""
+
+
+def _extract_thinking(obj) -> str:
+    if obj is None:
+        return ""
+    for field_name in _THINKING_FIELDS:
+        value = _field(obj, field_name)
+        if value is None:
+            continue
+        piece = _thinking_piece(value)
+        if piece:
+            return piece
+    return ""
+
+
+def _thinking_events_enabled() -> bool:
+    return bool(getattr(config, "SHOW_THINKING", True))
+
+
+def _text_piece(value) -> str:
+    if isinstance(value, str):
+        return value
+    if isinstance(value, list):
+        parts = []
+        for item in value:
+            if isinstance(item, str):
+                parts.append(item)
+            else:
+                part = _field(item, "text")
+                if isinstance(part, str):
+                    parts.append(part)
+        return "".join(parts)
+    return ""
+
+
+def _consume_stream(
+    stream,
+    *,
+    on_event=None,
+    cancel_event=None,
+    turn_id: str = "",
+    iteration: int = 1,
+):
+    """Assembles one streamed completion into a non-stream-shaped response."""
+    content_parts: list[str] = []
+    thinking_parts: list[str] = []
+    thinking_enabled = _thinking_events_enabled()
+    tool_records: dict[int, dict] = {}
+    finish_reason = None
+    usage_obj = None
+    try:
+        if cancel_event is not None and cancel_event.is_set():
+            raise TurnCancelled("turn cancelled before streaming started")
+        for chunk in stream:
+            if cancel_event is not None and cancel_event.is_set():
+                raise TurnCancelled("turn cancelled while streaming")
+            chunk_usage = _field(chunk, "usage")
+            if chunk_usage is not None:
+                usage_obj = chunk_usage
+            choices = _field(chunk, "choices") or []
+            if not choices:
+                continue
+            choice = choices[0]
+            delta = _field(choice, "delta")
+            if delta is None:
+                delta = _field(choice, "message")
+            reasoning = _extract_thinking(delta)
+            if reasoning:
+                thinking_parts.append(reasoning)
+                if thinking_enabled:
+                    _emit(
+                        on_event,
+                        ThinkingDelta(
+                            iteration=iteration,
+                            text=reasoning,
+                            turn_id=turn_id,
+                        ),
+                    )
+            text = _text_piece(_field(delta, "content"))
+            if text:
+                content_parts.append(text)
+                _emit(
+                    on_event,
+                    TextDelta(iteration=iteration, text=text, turn_id=turn_id),
+                )
+            delta_calls = _field(delta, "tool_calls") or []
+            for position, call in enumerate(delta_calls):
+                index = _field(call, "index", position)
+                if not isinstance(index, int):
+                    index = position
+                record = tool_records.setdefault(
+                    index,
+                    {
+                        "id": "",
+                        "type": "function",
+                        "name": "",
+                        "arguments": "",
+                        "extra_content": None,
+                    },
+                )
+                call_id = _field(call, "id")
+                if call_id:
+                    record["id"] = str(call_id)
+                call_type = _field(call, "type")
+                if call_type:
+                    record["type"] = str(call_type)
+                function = _field(call, "function")
+                if function is not None:
+                    name = _field(function, "name")
+                    if name:
+                        name = str(name)
+                        if not record["name"]:
+                            record["name"] = name
+                        elif not record["name"].endswith(name):
+                            record["name"] += name
+                    arguments = _field(function, "arguments")
+                    if arguments is not None:
+                        record["arguments"] += (
+                            arguments if isinstance(arguments, str) else str(arguments)
+                        )
+                extra = _field(call, "extra_content")
+                if extra is not None:
+                    record["extra_content"] = copy.deepcopy(extra)
+            choice_finish = _field(choice, "finish_reason")
+            if choice_finish is not None:
+                finish_reason = choice_finish
+    except BaseException:
+        _close_stream(stream)
+        raise
+    else:
+        _close_stream(stream)
+
+    thinking_text = "".join(thinking_parts)
+    if thinking_text and thinking_enabled:
+        _emit(
+            on_event,
+            ThinkingDone(iteration=iteration, text=thinking_text, turn_id=turn_id),
+        )
+
+    tool_calls = []
+    for index in sorted(tool_records):
+        record = tool_records[index]
+        call = SimpleNamespace(
+            id=record["id"],
+            type=record["type"],
+            function=SimpleNamespace(
+                name=record["name"], arguments=record["arguments"]
+            ),
+        )
+        if record["extra_content"] is not None:
+            call.extra_content = record["extra_content"]
+        tool_calls.append(call)
+
+    message = SimpleNamespace(
+        role="assistant",
+        content="".join(content_parts),
+        tool_calls=tool_calls or None,
+    )
+    choice = SimpleNamespace(message=message, finish_reason=finish_reason)
+    return SimpleNamespace(choices=[choice], usage=usage_obj)
+
+
+def _emit_nonstream_thinking(
+    response,
+    *,
+    on_event=None,
+    turn_id: str = "",
+    iteration: int = 1,
+) -> None:
+    choices = _field(response, "choices") or []
+    if not choices:
+        return
+    message = _field(choices[0], "message")
+    thinking = _extract_thinking(message)
+    if thinking and _thinking_events_enabled():
+        _emit(
+            on_event,
+            ThinkingDelta(iteration=iteration, text=thinking, turn_id=turn_id),
+        )
+        _emit(
+            on_event,
+            ThinkingDone(iteration=iteration, text=thinking, turn_id=turn_id),
+        )
+
+
+_THINKING_OPT_INS = {
+    "openrouter": {"extra_body": {"reasoning": {"enabled": True}}},
+    "gemini": {
+        "extra_body": {
+            "extra_body": {
+                "google": {"thinking_config": {"include_thoughts": True}}
+            }
+        }
+    },
+}
+
+
+def _thinking_opt_in(provider: str) -> dict:
+    if str(getattr(config, "THINKING_REQUEST", "off")).strip().lower() != "auto":
+        return {}
+    return copy.deepcopy(_THINKING_OPT_INS.get(providers.normalize(provider), {}))
+
+
+def _parameter_rejected(error_text: str, markers: tuple[str, ...]) -> bool:
+    """True when a 400 looks like rejection of an optional request field."""
+    if any(marker in error_text for marker in markers):
+        return True
+    excluded = (
+        "tool_call",
+        "tool choice",
+        "tool_use_failed",
+        "thought_signature",
+        "context_length",
+        "maximum context",
+        "context length",
+        "maximum number of tokens",
+        "input token count",
+    )
+    if any(marker in error_text for marker in excluded):
+        return False
+    generic = (
+        "unknown",
+        "unrecognized",
+        "unsupported",
+        "not supported",
+        "not allowed",
+        "not permitted",
+        "unexpected",
+        "extra field",
+        "extra fields",
+        "invalid",
+        "bad request",
+        "http 400",
+    )
+    return any(marker in error_text for marker in generic) or not error_text.strip()
 
 
 def _clip_text(value, limit: int) -> str:
@@ -264,19 +582,29 @@ def _request_completion(
     tool_schemas,
     budget,
     allow_tools=True,
+    *,
+    on_event=None,
+    cancel_event=None,
+    turn_id: str = "",
+    iteration: int = 1,
 ):
     """Calls the provider once, handling reactive provider errors.
 
     413 or a context-length error compacts history once and retries once. 429
     waits for the provider's retry hint. 5xx and transport errors use bounded
     backoff. The client is built with max_retries=0 so these decisions are made
-    here, visibly, instead of inside the SDK.
+    here, visibly, instead of inside the SDK. With streaming enabled the chunk
+    stream is assembled into one response-shaped object so the agent loop is
+    identical for streamed and non-streamed providers.
     """
     model_key = f"{provider}:{model_name}"
     maybe_auto_compact_fn = _agent_attr("maybe_auto_compact", maybe_auto_compact)
     prepare_payload_fn = _agent_attr("_prepare_payload", _prepare_payload)
     compact_history_fn = _agent_attr("compact_history", compact_history)
     max_retries_setting = _agent_attr("LLM_MAX_RETRIES", LLM_MAX_RETRIES)
+
+    if cancel_event is not None and cancel_event.is_set():
+        raise TurnCancelled("turn cancelled before the request")
 
     # Automatic compaction is a request-path decision: it must see the system
     # prompt, the tool schemas and the whole history before it can know whether
@@ -295,13 +623,15 @@ def _request_completion(
         measured_tokens = compaction.after_tokens
         if compaction.changed:
             messages[:] = compaction.messages
-            print(
+            _status(
+                on_event,
                 "[Session] Auto-compacted: "
                 f"~{compaction.before_tokens} -> ~{compaction.after_tokens} tokens, "
                 f"saved ~{compaction.reduction} ({compaction.percent_reduction:.0f}%), "
                 f"target {compaction.target_tokens:.0f} "
                 f"{'reached' if compaction.reached_target else 'not reached'}. "
-                f"Reason: {compaction.reason}."
+                f"Reason: {compaction.reason}.",
+                turn_id,
             )
         elif (
             compaction.eligible
@@ -309,9 +639,11 @@ def _request_completion(
         ):
             # Eligible and over threshold, yet nothing was worth changing: say why,
             # including the protected floor, instead of silently retrying every turn.
-            print(
+            _status(
+                on_event,
                 f"[Session] Auto-compaction left the request at ~{compaction.after_tokens} "
-                f"tokens (floor ~{compaction.floor_tokens}): {compaction.reason}."
+                f"tokens (floor ~{compaction.floor_tokens}): {compaction.reason}.",
+                turn_id,
             )
 
     payload, approx, fits, use_tools = prepare_payload_fn(
@@ -334,16 +666,31 @@ def _request_completion(
             "enough. Use /clear or choose a model with a larger context window."
         )
 
+    stream_enabled = bool(getattr(config, "LLM_STREAM", True))
+    use_stream_options = stream_enabled
+    stream_options_retried = False
+    thinking_opt_in = _thinking_opt_in(provider)
+    use_thinking_opt_in = bool(thinking_opt_in)
+    thinking_opt_in_retried = False
     transient_retries = rate_retries = 0
     shrunk = False
     fallback_retried = False
     while True:
+        if cancel_event is not None and cancel_event.is_set():
+            raise TurnCancelled("turn cancelled before the request")
         kwargs = {"model": model_name, "messages": payload}
         if budget.max_output_tokens is not None:
             kwargs["max_tokens"] = budget.max_output_tokens
         if use_tools:
             kwargs["tools"] = tool_schemas
             kwargs["tool_choice"] = "auto"
+        if stream_enabled:
+            kwargs["stream"] = True
+            if use_stream_options:
+                kwargs["stream_options"] = {"include_usage": True}
+        if use_thinking_opt_in:
+            for key, value in thinking_opt_in.items():
+                kwargs[key] = copy.deepcopy(value)
         # When tools are omitted, tool_choice is omitted too: some strict
         # OpenAI-compatible backends reject tool_choice="none" beside an old
         # tool transcript or with a model that still emits tool syntax.
@@ -351,7 +698,24 @@ def _request_completion(
         try:
             context_view.capture(kwargs)
             response, headers = _create_completion(client, **kwargs)
+            if stream_enabled and _looks_like_stream(response):
+                response = _consume_stream(
+                    response,
+                    on_event=on_event,
+                    cancel_event=cancel_event,
+                    turn_id=turn_id,
+                    iteration=iteration,
+                )
+            else:
+                _emit_nonstream_thinking(
+                    response,
+                    on_event=on_event,
+                    turn_id=turn_id,
+                    iteration=iteration,
+                )
         except Exception as exc:
+            if isinstance(exc, TurnCancelled):
+                raise
             status = getattr(exc, "status_code", None)
             headers = getattr(getattr(exc, "response", None), "headers", None) or {}
             error_text = providers.redact_error(exc).lower()
@@ -384,8 +748,46 @@ def _request_completion(
                         f"compaction still leaves ~{approx} input tokens "
                         f"(budget {budget.max_input_tokens})."
                     ) from exc
-                print(
-                    f"[Agent] HTTP {status} context overflow; retry 1/1 now with ~{approx} input tokens."
+                _status(
+                    on_event,
+                    f"[Agent] HTTP {status} context overflow; retry 1/1 now with ~{approx} input tokens.",
+                    turn_id,
+                )
+                continue
+
+            if (
+                status == 400
+                and use_stream_options
+                and not stream_options_retried
+                and any(
+                    marker in error_text
+                    for marker in ("stream_options", "stream options", "include_usage")
+                )
+            ):
+                stream_options_retried = True
+                use_stream_options = False
+                _status(
+                    on_event,
+                    "[Agent] HTTP 400; retry 1/1 now without stream_options.",
+                    turn_id,
+                )
+                continue
+
+            if (
+                status == 400
+                and use_thinking_opt_in
+                and not thinking_opt_in_retried
+                and _parameter_rejected(
+                    error_text,
+                    ("thinking", "reasoning", "extra_body", "include_thoughts", "google"),
+                )
+            ):
+                thinking_opt_in_retried = True
+                use_thinking_opt_in = False
+                _status(
+                    on_event,
+                    "[Agent] HTTP 400; retry 1/1 now without the thinking request field.",
+                    turn_id,
                 )
                 continue
 
@@ -394,9 +796,11 @@ def _request_completion(
                     fallback_retried = True
                     use_tools = False
                     payload = _flatten_payload(payload)
-                    print(
+                    _status(
+                        on_event,
                         "[Agent] HTTP 400; retry 1/1 now "
-                        "as a plain-text request without tools."
+                        "as a plain-text request without tools.",
+                        turn_id,
                     )
                     continue
                 raise ToolFallbackError(
@@ -410,8 +814,12 @@ def _request_completion(
                     raise RuntimeError(f"Provider 429 kept failing after {maximum} retries.") from exc
                 wait = _retry_after_seconds(headers, 2 ** (rate_retries + 1))
                 rate_retries += 1
-                print(f"[Agent] HTTP 429; retry {rate_retries}/{maximum} in {wait:.2f}s.")
-                time.sleep(wait)
+                _status(
+                    on_event,
+                    f"[Agent] HTTP 429; retry {rate_retries}/{maximum} in {wait:.2f}s.",
+                    turn_id,
+                )
+                _wait_seconds(wait, cancel_event)
                 continue
 
             transport_error = isinstance(exc, (APIConnectionError, ConnectionError, TimeoutError))
@@ -423,8 +831,12 @@ def _request_completion(
                 wait = min(20, 2 ** min(transient_retries, 5) + random.uniform(0, 0.5))
                 wait = _retry_after_seconds(headers, wait)
                 transient_retries += 1
-                print(f"[Agent] {label}; retry {transient_retries}/{maximum} in {wait:.2f}s.")
-                time.sleep(wait)
+                _status(
+                    on_event,
+                    f"[Agent] {label}; retry {transient_retries}/{maximum} in {wait:.2f}s.",
+                    turn_id,
+                )
+                _wait_seconds(wait, cancel_event)
                 continue
 
             raise
@@ -448,5 +860,16 @@ def _request_completion(
                 token_usage,
                 provider=provider,
                 estimated_tokens=approx,
+            )
+            _emit(
+                on_event,
+                UsageUpdated(
+                    input_tokens=token_usage.input,
+                    output_tokens=token_usage.output,
+                    cached_tokens=token_usage.cached,
+                    total_tokens=token_usage.effective_total,
+                    estimated_input=approx,
+                    turn_id=turn_id,
+                ),
             )
             return response

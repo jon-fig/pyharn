@@ -337,6 +337,13 @@ DEDUPE_TOOL_CALLS = os.getenv("DEDUPE_TOOL_CALLS", "0").strip().lower() in (
 MAX_OUTPUT_TOKENS = _number("MAX_OUTPUT_TOKENS", None, int)
 LLM_TIMEOUT = _number("LLM_TIMEOUT", 60.0, float)
 LLM_MAX_RETRIES = _number("LLM_MAX_RETRIES", 4, int)
+# Streaming is the default; 0 uses the single-response path.
+LLM_STREAM = _env_flag("LLM_STREAM", True)
+# Show provider reasoning live when the provider returns it; 0 hides it.
+SHOW_THINKING = _env_flag("SHOW_THINKING", True)
+# off keeps requests strictly OpenAI-compatible. auto opts in only for known
+# providers and retries once without the field when a server rejects it.
+THINKING_REQUEST = _choice("THINKING_REQUEST", "off", ("off", "auto"))
 # GET /models is a control-plane call, not a completion: a slow or blocked
 # discovery endpoint should not hold up the REPL for the completion timeout.
 MODEL_DISCOVERY_TIMEOUT = _number("MODEL_DISCOVERY_TIMEOUT", 20.0, float)

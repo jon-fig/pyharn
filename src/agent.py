@@ -8,6 +8,7 @@ iteration loop. Thin re-exports preserve existing imports from tests and tools.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import re
 import types
@@ -31,11 +32,21 @@ from src import (
 )
 from src.budget import compact_history, maybe_auto_compact
 from src.config import LLM_MAX_RETRIES
+from src.events import (
+    Status,
+    ToolCompleted,
+    ToolRequested,
+    ToolStarted,
+    TurnCompleted,
+    TurnError,
+    TurnStarted,
+)
 from src.llm_client import get_llm_client
 from src.memory import save_memory
 from src.provider_calls import (  # re-exported for existing callers/tests
     BudgetExceeded,
     ToolFallbackError,
+    TurnCancelled,
     _clip_text,
     _create_completion,
     _flatten_messages,
@@ -220,10 +231,11 @@ def _mutation_succeeded(name: str, result: str) -> bool:
     return False
 
 
-def get_tooling():
+def get_tooling(cancel_event=None):
     """Returns (openai_schemas, dispatch) for the MCP tool server and native tools.
 
     dispatch(name, arguments) -> str, and is responsible for its own errors.
+    ``cancel_event`` optionally lets run_command stop its child process group.
     """
     # Imported lazily so importing this module never pays the server startup cost.
     from src.mcp_client import get_bridge
@@ -306,8 +318,15 @@ def get_tooling():
             result = None
             succeeded = False
             try:
-                result = native_tools.HANDLERS[name](**arguments)
+                if name == "run_command" and cancel_event is not None:
+                    result = command_runner.run_command(
+                        arguments, cancel_event=cancel_event
+                    )
+                else:
+                    result = native_tools.HANDLERS[name](**arguments)
                 succeeded = _mutation_succeeded(name, result)
+            except TurnCancelled:
+                raise
             except (ValueError, OSError, TypeError, RuntimeError, re.error, TimeoutError) as exc:
                 result = f"Error: {name}: {exc}"
                 succeeded = False
@@ -349,18 +368,65 @@ def _truncation_notice() -> str:
     )
 
 
-def run_agent(user_prompt: str, messages: list, provider: str | None = None) -> str:
-    """
-    Takes a user prompt and the conversation message history, then executes
-    the agentic loop (calling tools iteratively) until the model provides a final text response.
+def _notify(on_event, message: str, turn_id: str = "") -> None:
+    if on_event is not None:
+        on_event(Status(message=message, turn_id=turn_id))
+    else:
+        print(message)
 
-    Raises AgentError when the turn could not finish (provider failure, context
-    overflow, truncated tool call). Returning that text as if it were an answer
-    made a failed turn look successful, and saved it as history.
-    """
-    provider = providers.normalize(provider or config.LLM_PROVIDER)
+
+def _trace(on_event, message: str) -> None:
+    if on_event is None:
+        print(message)
+
+
+def _summarize_tool_call(name: str, arguments: object) -> str:
+    if not isinstance(arguments, dict):
+        return _clip_text(arguments, 120)
+    if name in ("read_file", "write_file"):
+        value = arguments.get("path") or arguments.get("file_path") or ""
+        return _clip_text(value, 120)
+    if name == "apply_patch":
+        patch = arguments.get("patch")
+        if isinstance(patch, dict):
+            return _clip_text(patch.get("path") or "", 120)
+        return ""
+    if name in ("glob", "grep"):
+        pattern = arguments.get("pattern") or ""
+        target = arguments.get("path") or ""
+        text = str(pattern)
+        if target:
+            text += f" in {target}"
+        return _clip_text(text, 120)
+    if name == "run_command":
+        command = arguments.get("command")
+        if command:
+            return _clip_text(command, 120)
+        argv = arguments.get("argv")
+        if isinstance(argv, list):
+            return _clip_text(" ".join(str(item) for item in argv), 120)
+        return ""
+    if name == "git_diff":
+        return _clip_text(arguments.get("path") or "", 120)
+    if name == "install_package":
+        return _clip_text(arguments.get("package_name") or arguments.get("package") or "", 120)
+    if name == "memory_save":
+        return _clip_text(arguments.get("memory") or "", 120)
+    return ""
+
+
+def _run_turn(
+    user_prompt: str,
+    messages: list,
+    provider: str,
+    *,
+    turn_id: str = "",
+    on_event=None,
+    cancel_event=None,
+) -> str:
+    """Runs the agentic iteration loop for one already-started turn."""
     client, model_name = get_llm_client(provider)
-    tool_schemas, dispatch_tool = get_tooling()
+    tool_schemas, dispatch_tool = get_tooling(cancel_event=cancel_event)
     checkpoints.begin_turn(user_prompt)
 
     # Context metadata comes from the models.dev catalog; explicit env
@@ -393,6 +459,8 @@ def run_agent(user_prompt: str, messages: list, provider: str | None = None) -> 
     # Agentic loop. The last iteration (or the one after the tool-call cap) gets
     # no tools, so the model has to write its honest summary from what it has.
     for current_iteration in range(1, max_iterations + 1):
+        if cancel_event is not None and cancel_event.is_set():
+            raise TurnCancelled("turn cancelled before the next iteration")
         forced_by_iteration = current_iteration == max_iterations
         final_no_tools = forced_by_iteration or tool_call_limit_reached
         if final_no_tools:
@@ -400,14 +468,24 @@ def run_agent(user_prompt: str, messages: list, provider: str | None = None) -> 
                 limit_name, limit_value = "MAX_TOOL_CALLS_PER_TURN", max_tool_calls
             else:
                 limit_name, limit_value = "MAX_ITERATIONS", max_iterations
-            print(
+            _notify(
+                on_event,
                 f"[Agent] Reached {limit_name} ({limit_value}); "
-                "summarizing without further tool calls."
+                "summarizing without further tool calls.",
+                turn_id,
             )
             iteration_prompt = system_prompt + _final_iteration_note(limit_name, limit_value)
         else:
             iteration_prompt = system_prompt
 
+        request_hooks = {}
+        if on_event is not None or cancel_event is not None:
+            request_hooks = {
+                "on_event": on_event,
+                "cancel_event": cancel_event,
+                "turn_id": turn_id,
+                "iteration": current_iteration,
+            }
         try:
             response = _request_completion(
                 client,
@@ -418,13 +496,16 @@ def run_agent(user_prompt: str, messages: list, provider: str | None = None) -> 
                 tool_schemas,
                 budget,
                 allow_tools=not final_no_tools,
+                **request_hooks,
             )
+        except TurnCancelled:
+            raise
         except BudgetExceeded as exc:
             message = (
                 f"I stopped before sending the request: {exc}. "
                 "Everything done so far is saved in the workspace; ask for a smaller step."
             )
-            print(f"[Agent Warning] {message}")
+            _notify(on_event, f"[Agent Warning] {message}", turn_id)
             messages.append({"role": "assistant", "content": message})
             raise AgentError(message) from exc
         except ToolFallbackError as exc:
@@ -436,13 +517,16 @@ def run_agent(user_prompt: str, messages: list, provider: str | None = None) -> 
                 "I flattened the old tool transcript so the next message can continue; "
                 "ask me to continue or use /clear."
             )
-            print(f"[Agent Warning] {message}")
+            _notify(on_event, f"[Agent Warning] {message}", turn_id)
             messages.append({"role": "assistant", "content": message})
             raise AgentError(message) from exc
         except Exception as exc:
             raise AgentError(
                 f"Error communicating with LLM provider: {providers.redact_error(exc)}"
             ) from exc
+
+        if cancel_event is not None and cancel_event.is_set():
+            raise TurnCancelled("turn cancelled after the response")
 
         choice = response.choices[0]
         response_message = choice.message
@@ -461,7 +545,7 @@ def run_agent(user_prompt: str, messages: list, provider: str | None = None) -> 
                 "composing a tool call, so I did not run it. Ask me to retry that "
                 "step in smaller pieces."
             )
-            print(f"[Agent Warning] {message}")
+            _notify(on_event, f"[Agent Warning] {message}", turn_id)
             messages.append({"role": "assistant", "content": message})
             raise AgentError(message)
 
@@ -480,7 +564,7 @@ def run_agent(user_prompt: str, messages: list, provider: str | None = None) -> 
             if bare_json is not None:
                 func_name, arguments_json = bare_json
                 call_id = f"call_{uuid.uuid4().hex[:12]}"
-                print(f"[Agent Info] Captured text-based tool call -> '{func_name}'")
+                _trace(on_event, f"[Agent Info] Captured text-based tool call -> '{func_name}'")
 
                 detected_tool_calls = [
                     types.SimpleNamespace(
@@ -512,13 +596,13 @@ def run_agent(user_prompt: str, messages: list, provider: str | None = None) -> 
                         "I wrote a tool call as text, but it was malformed or cut "
                         "off, so nothing was executed. Ask me to retry that step."
                     )
-                    print(f"[Agent Warning] {message}")
+                    _notify(on_event, f"[Agent Warning] {message}", turn_id)
                     messages.append(_message_dict(response_message))
                     raise AgentError(message)
 
                 call_ids = [f"call_{uuid.uuid4().hex[:12]}" for _ in minimax_calls]
                 names = ", ".join(f"'{name}'" for name, _ in minimax_calls)
-                print(f"[Agent Info] Captured text-based tool call(s) -> {names}")
+                _trace(on_event, f"[Agent Info] Captured text-based tool call(s) -> {names}")
                 detected_tool_calls = [
                     types.SimpleNamespace(
                         id=call_id,
@@ -545,18 +629,30 @@ def run_agent(user_prompt: str, messages: list, provider: str | None = None) -> 
             messages.append(fallback_assistant or _message_dict(response_message))
 
             for tool_call in detected_tool_calls:
+                if cancel_event is not None and cancel_event.is_set():
+                    raise TurnCancelled("turn cancelled before a tool call")
                 function_name = tool_call.function.name
                 raw_arguments = tool_call.function.arguments
+                call_id = getattr(tool_call, "id", "") or ""
 
-                print(f"\n[Agent Action] Executing tool -> '{function_name}'")
+                _trace(on_event, f"\n[Agent Action] Executing tool -> '{function_name}'")
 
                 try:
                     arguments = json.loads(raw_arguments) if isinstance(raw_arguments, str) else (raw_arguments or {})
                 except json.JSONDecodeError as jde:
                     error_feedback = f"Error: Failed to parse tool arguments as valid JSON: {str(jde)}."
-                    print(f"[Agent Warning] {error_feedback}")
+                    _notify(on_event, f"[Agent Warning] {error_feedback}", turn_id)
+                    _emit_tool_requested(on_event, call_id, function_name, "", turn_id)
+                    _emit_tool_started(on_event, call_id, function_name, turn_id)
+                    _emit_tool_completed(
+                        on_event, call_id, function_name, error_feedback, turn_id,
+                        error=True,
+                    )
                     messages.append({"role": "tool", "tool_call_id": tool_call.id, "content": error_feedback})
                     continue
+
+                summary = _summarize_tool_call(function_name, arguments)
+                _emit_tool_requested(on_event, call_id, function_name, summary, turn_id)
 
                 key = None
                 if config.DEDUPE_TOOL_CALLS:
@@ -568,9 +664,11 @@ def run_agent(user_prompt: str, messages: list, provider: str | None = None) -> 
                         f"executions, so '{function_name}' was not run. Do not claim it "
                         "ran; summarize what actually completed and what remains undone."
                     )
-                    print(
+                    _notify(
+                        on_event,
                         f"[Agent Warning] Per-turn tool-call limit reached "
-                        f"({max_tool_calls}); '{function_name}' was not executed."
+                        f"({max_tool_calls}); '{function_name}' was not executed.",
+                        turn_id,
                     )
                 elif key is not None and key in seen:
                     earlier = seen[key]
@@ -583,11 +681,14 @@ def run_agent(user_prompt: str, messages: list, provider: str | None = None) -> 
                         f"[Not executed again: '{function_name}' already ran with these exact "
                         f"arguments this turn. Earlier result:]\n{head}"
                     )
-                    print(f"[Agent Info] Skipped duplicate '{function_name}' call.")
+                    _trace(on_event, f"[Agent Info] Skipped duplicate '{function_name}' call.")
                 else:
+                    _emit_tool_started(on_event, call_id, function_name, turn_id)
                     # Execute through the MCP bridge / native dispatch
                     try:
                         tool_result = dispatch_tool(function_name, arguments)
+                    except TurnCancelled:
+                        raise
                     except KeyError:
                         tool_result = f"Error: Tool '{function_name}' does not exist in the environment."
                     except Exception as tool_exc:
@@ -597,7 +698,10 @@ def run_agent(user_prompt: str, messages: list, provider: str | None = None) -> 
                         seen[key] = str(tool_result)
 
                 preview = str(tool_result)[:150].replace('\n', ' ')
-                print(f"[Agent Result] Output -> {preview}...")
+                _trace(on_event, f"[Agent Result] Output -> {preview}...")
+                _emit_tool_completed(
+                    on_event, call_id, function_name, str(tool_result), turn_id
+                )
 
                 # Feed the tool execution result back into the loop
                 messages.append({
@@ -627,9 +731,135 @@ def run_agent(user_prompt: str, messages: list, provider: str | None = None) -> 
 
             messages.append({"role": "assistant", "content": content})
             if finish_reason == "length":
-                print(
+                _notify(
+                    on_event,
                     "[Agent Warning] Answer hit the provider's "
-                    "output limit; it is truncated."
+                    "output limit; it is truncated.",
+                    turn_id,
                 )
                 return content + _truncation_notice()
             return content
+
+    # The loop always returns from inside the final iteration.
+    raise AgentError("turn ended without a final response")
+
+
+def _emit_tool_requested(on_event, call_id, name, summary, turn_id):
+    if on_event is not None:
+        on_event(
+            ToolRequested(
+                call_id=call_id, name=name, summary=summary, turn_id=turn_id
+            )
+        )
+
+
+def _emit_tool_started(on_event, call_id, name, turn_id):
+    if on_event is not None:
+        on_event(ToolStarted(call_id=call_id, name=name, turn_id=turn_id))
+
+
+def _emit_tool_completed(on_event, call_id, name, result, turn_id, *, error=None):
+    if on_event is None:
+        return
+    text = str(result)
+    preview = text[:200].replace("\n", " ")
+    truncated = len(text) > 200
+    if error is None:
+        error = text.lstrip().startswith("Error")
+    on_event(
+        ToolCompleted(
+            call_id=call_id,
+            name=name,
+            preview=preview,
+            truncated=truncated,
+            error=bool(error),
+            turn_id=turn_id,
+        )
+    )
+
+
+def run_agent(
+    user_prompt: str,
+    messages: list,
+    provider: str | None = None,
+    *,
+    on_event=None,
+    cancel_event=None,
+    approval_handler=None,
+) -> str:
+    """
+    Takes a user prompt and the conversation message history, then executes
+    the agentic loop (calling tools iteratively) until the model provides a final text response.
+
+    Raises AgentError when the turn could not finish (provider failure, context
+    overflow, truncated tool call). Returning that text as if it were an answer
+    made a failed turn look successful, and saved it as history. Cancellation
+    restores the pre-turn history and emits turn_completed(cancelled=True).
+    """
+    provider = providers.normalize(provider or config.LLM_PROVIDER)
+    turn_id = uuid.uuid4().hex[:12]
+    started = time.monotonic()
+    previous_messages = list(messages)
+
+    def emit(event):
+        if on_event is not None:
+            on_event(event)
+
+    emit(TurnStarted(prompt=user_prompt, turn_id=turn_id))
+    binding = (
+        approval.turn_handler(approval_handler)
+        if approval_handler is not None
+        else contextlib.nullcontext()
+    )
+    try:
+        with binding:
+            content = _run_turn(
+                user_prompt,
+                messages,
+                provider,
+                turn_id=turn_id,
+                on_event=on_event,
+                cancel_event=cancel_event,
+            )
+    except TurnCancelled:
+        messages[:] = previous_messages
+        context_view.reset()
+        emit(
+            TurnCompleted(
+                final_text="",
+                elapsed_ms=round((time.monotonic() - started) * 1000, 1),
+                cancelled=True,
+                turn_id=turn_id,
+            )
+        )
+        raise
+    except KeyboardInterrupt:
+        messages[:] = previous_messages
+        context_view.reset()
+        emit(
+            TurnCompleted(
+                final_text="",
+                elapsed_ms=round((time.monotonic() - started) * 1000, 1),
+                cancelled=True,
+                turn_id=turn_id,
+            )
+        )
+        raise
+    except Exception as exc:
+        emit(
+            TurnError(
+                error=str(exc),
+                elapsed_ms=round((time.monotonic() - started) * 1000, 1),
+                turn_id=turn_id,
+            )
+        )
+        raise
+    emit(
+        TurnCompleted(
+            final_text=content,
+            elapsed_ms=round((time.monotonic() - started) * 1000, 1),
+            cancelled=False,
+            turn_id=turn_id,
+        )
+    )
+    return content
