@@ -19,6 +19,7 @@ and tool calls against one OpenAI-compatible endpoint.
 | `src/main.py` | CLI entry point, REPL, slash commands, session persistence calls |
 | `src/runtime.py` | Asyncio interactive controller: one worker-thread turn, event queue, FIFO prompt queue, foreground approval bridge and session save |
 | `src/events.py` | Typed frozen event dataclasses (`.to_dict()` JSON wire format) shared by the agent and runtime |
+| `src/stdio_server.py` | Versioned JSON-lines stdio protocol backed by the shared runtime; protocol output is isolated from incidental stdout |
 | `src/agent.py` | Slim turn orchestrator: static prompt, tool dispatch, gates, iteration loop and public API re-exports |
 | `src/tool_parsing.py` | Native/JSON/MiniMax tool-call parsing, message/argument normalization and path validation |
 | `src/provider_calls.py` | Payload preparation, no-tools flattening, timeout/retry loop and usage recording |
@@ -127,6 +128,24 @@ turn-scoped handler bound on the worker thread; the foreground displays the exac
   `SHOW_THINKING=0` hides them. A cancelled stream/retry closes immediately and
   never retries; `run_command` polls its child process group and terminates it on
   cancel.
+
+## JSON-lines client protocol
+
+`python -m src.main --protocol jsonl` replaces the console REPL with a
+versioned, line-delimited JSON interface. The server reuses `Runtime` for turn
+execution, queuing, cancellation, approvals and foreground session saves; it
+does not implement a second agent loop. Stdout is reserved for one JSON object
+per line, while incidental application output is redirected to stderr.
+
+The server first sends a `hello` object with protocol version 1 and active
+workspace/provider/model/budget/sandbox/session metadata. It then forwards the
+typed `src/events.py` objects as JSON, accepts `submit`, `command`,
+`approval_response`, `cancel` and `shutdown` messages, returns correlated
+`command_result` envelopes, and reports malformed input as `protocol_error`.
+EOF and shutdown cancel active work and end with `bye`.
+
+The optional `tui/` Rust client is being introduced separately and requires
+Rust/Cargo 1.88 or newer.
 
 ## Workspace switching and context visibility
 

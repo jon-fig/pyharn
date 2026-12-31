@@ -46,6 +46,23 @@ Always start it with the venv's interpreter, as a module:
 .venv/bin/python -m src.main                  # POSIX
 ```
 
+For a client that speaks the JSON-lines protocol instead of the console REPL:
+
+```bash
+.venv/bin/python -m src.main --protocol jsonl --workspace /path/to/repo
+```
+
+The protocol reserves stdout for versioned JSON objects and sends incidental
+diagnostics to stderr. A client sends one object per line (`submit`, `command`,
+`approval_response`, `cancel`, or `shutdown`). The Python server reuses
+`src/runtime.py` for turns, queued prompts, approval handshakes and session
+persistence.
+
+The Rust `tui/` crate is not present in this checkout: neither `rustc` nor
+`cargo` is installed. The JSONL server is independently usable. Once Rust/Cargo
+1.88 or newer is available, a later pass can add the crate and its build/run
+instructions.
+
 - `python src/main.py` does not work (absolute `src.*` imports); use
   `-m src.main`.
 - A global interpreter is refused with an install/start command instead of

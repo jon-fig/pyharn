@@ -131,7 +131,20 @@ Then start with the environment's interpreter:
 | `exit` / `quit` | Quit (history is saved automatically) |
 
 CLI flags: `--provider <name>`, `--model <id>`, `--list-models`,
-`--list-providers`, `--debug-tokens`, `--no-session`.
+`--list-providers`, `--debug-tokens`, `--no-session`, and `--protocol jsonl`
+(versioned JSON-lines stdio mode for external clients).
+
+The Phase 3 JSONL bridge is available without changing the normal REPL:
+
+```bash
+.venv/bin/python -m src.main --protocol jsonl --workspace /path/to/repo
+```
+
+It emits a `hello` envelope, typed turn events, and command results on stdout;
+send one JSON object per input line (`submit`, `command`, `approval_response`,
+`cancel`, or `shutdown`). The standalone Rust TUI is a separate `tui/` crate and
+requires Rust/Cargo 1.88 or newer. It is not included in this checkout because
+that toolchain is unavailable; see the development guide.
 
 Launches and workspace switches start fresh. Use `-c` / `--continue` to resume
 the latest chat, or `-s ID` / `--session ID` for a specific ID or unique prefix.
