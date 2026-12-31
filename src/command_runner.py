@@ -11,6 +11,7 @@ import time
 from pathlib import Path
 
 from src import config, repo_tools, sandbox
+from src.events import TurnCancelled
 
 DEFAULT_TIMEOUT = 60.0
 MAX_TIMEOUT = 300.0
@@ -141,10 +142,20 @@ def describe_action(arguments=None, *, command=None, argv=None, cwd=None, timeou
     return details
 
 
-def run_command(arguments=None, *, command=None, argv=None, cwd=None, timeout=None) -> str:
+def run_command(
+    arguments=None,
+    *,
+    command=None,
+    argv=None,
+    cwd=None,
+    timeout=None,
+    cancel_event=None,
+) -> str:
     """Executes one approved command and returns a structured JSON result."""
     arguments = _arguments_dict(arguments, command, argv, cwd, timeout)
     raw_argv, cwd, timeout, _display = _validate(arguments)
+    if cancel_event is not None and cancel_event.is_set():
+        raise TurnCancelled("command cancelled before it started")
     root = _workspace_root()
     wrapped = sandbox.build_command(
         raw_argv,
@@ -167,7 +178,35 @@ def run_command(arguments=None, *, command=None, argv=None, cwd=None, timeout=No
         env=env,
     )
     try:
-        out_bytes, err_bytes = process.communicate(timeout=timeout)
+        if cancel_event is None:
+            out_bytes, err_bytes = process.communicate(timeout=timeout)
+        else:
+            deadline = time.monotonic() + timeout
+            out_bytes, err_bytes = b"", b""
+            while True:
+                if cancel_event.is_set():
+                    _terminate_process_group(process)
+                    try:
+                        process.communicate(timeout=2)
+                    except (subprocess.TimeoutExpired, OSError):
+                        pass
+                    raise TurnCancelled("command cancelled")
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    timed_out = True
+                    _terminate_process_group(process)
+                    try:
+                        out_bytes, err_bytes = process.communicate(timeout=2)
+                    except (subprocess.TimeoutExpired, OSError):
+                        out_bytes, err_bytes = b"", b""
+                    break
+                try:
+                    out_bytes, err_bytes = process.communicate(
+                        timeout=min(0.1, remaining)
+                    )
+                    break
+                except subprocess.TimeoutExpired:
+                    continue
     except subprocess.TimeoutExpired:
         timed_out = True
         _terminate_process_group(process)

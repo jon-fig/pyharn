@@ -14,7 +14,9 @@ Session allows live only in memory for the current session and are cleared on
 
 from __future__ import annotations
 
+import contextlib
 import sys
+import threading
 from typing import Callable, TextIO
 
 from src import config, prompt_input
@@ -33,6 +35,10 @@ _CATEGORY_ATTRS = {
 # prompt. set_approver(None) restores it.
 _approver: Callable[[str], object] | None = None
 _session_allows: set[str] = set()
+# A turn-scoped handler bound on the worker thread. In the interactive runtime
+# it forwards the question to the foreground loop, so the worker never touches
+# stdin while prompt_toolkit owns the terminal.
+_turn_binding = threading.local()
 
 _AFFIRMATIVE = {"y", "yes"}
 _SESSION_VALUES = {"s", "session", "always"}
@@ -51,6 +57,27 @@ def set_approver(approver: Callable[[str], object] | None) -> None:
     """Installs (or removes) a programmatic approver."""
     global _approver
     _approver = approver
+
+
+@contextlib.contextmanager
+def turn_handler(handler: Callable[[str, str], object] | None):
+    """Binds a turn-scoped ``handler(category, details) -> bool|str``.
+
+    The binding is thread-local so the worker thread can route approval checks
+    (including nested tool checks) through the foreground while other threads
+    keep their own fallback behavior.
+    """
+    previous = getattr(_turn_binding, "handler", None)
+    _turn_binding.handler = handler
+    try:
+        yield
+    finally:
+        _turn_binding.handler = previous
+
+
+def bound_handler():
+    """Returns the current thread's bound turn handler, if any."""
+    return getattr(_turn_binding, "handler", None)
 
 
 def clear_session_allows() -> None:
@@ -117,7 +144,13 @@ def _answer(value: object, category: str) -> bool:
     return text in _AFFIRMATIVE or text in _ALLOW_VALUES
 
 
-def check(category: str, details: object, stream: TextIO | None = None) -> bool:
+def check(
+    category: str,
+    details: object,
+    stream: TextIO | None = None,
+    *,
+    handler: Callable[[str, str], object] | None = None,
+) -> bool:
     """Enforces the configured policy for one action before it executes."""
     category = str(category or "").strip().lower()
     effective = mode(category)
@@ -136,6 +169,9 @@ def check(category: str, details: object, stream: TextIO | None = None) -> bool:
 
     text = _format_details(details)
     prompt = f"[Approval] {category}: {text}\n{PROMPT_CHOICES}"
+    active_handler = handler if handler is not None else bound_handler()
+    if active_handler is not None:
+        return _answer(active_handler(category, text), category)
     if _approver is not None:
         return _answer(_approver(prompt), category)
 
@@ -162,6 +198,9 @@ def request(prompt: str, details: object = None, stream: TextIO | None = None) -
     if details is not None and stream is None and hasattr(details, "write"):
         stream = details
     out = stream or sys.stdout
+    active_handler = bound_handler()
+    if active_handler is not None:
+        return _answer(active_handler("external_mcp", prompt), "external_mcp")
     if _approver is not None:
         return _answer(_approver(prompt), "external_mcp")
     print(prompt, file=out, flush=True)
