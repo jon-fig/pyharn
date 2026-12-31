@@ -42,6 +42,11 @@ migrated or deleted.
   model metadata, `/context` block breakdown with redacted request export,
   history compaction, tool-output truncation, pre-flight refusals, and reactive
   413/429/5xx handling. Today's usage is recorded locally for visibility.
+- **Streaming, thinking and queued prompts** — responses stream live by default
+  (`LLM_STREAM=1`), provider reasoning is shown separately when available
+  (`SHOW_THINKING=1`), and the interactive TTY REPL keeps accepting prompts while
+  a turn runs. Type normal text to queue it, or use `/cancel`, `/steer` or
+  `/queue`; state-changing slash commands wait for the turn to finish.
 - **Live workspace switching** — `/cd` validates before switching, persists the
   outgoing session, starts fresh, reloads the incoming state/`AGENTS.md`, and restarts MCP.
 - **Session persistence** — conversation history, model choices, usage counters
@@ -115,6 +120,9 @@ Then start with the environment's interpreter:
 | `/undo` | Revert agent-owned file edits from the latest turn checkpoint |
 | `/undo list` (`/checkpoints`) | List saved checkpoints with timestamp, label and paths; `/undo --force` overrides hash checks |
 | `/compact [target_tokens]` | Shorten older tool exchanges toward the default or specified token target |
+| `/queue` / `/queue clear` | List or clear pending queued prompts while a turn runs |
+| `/cancel` (`/stop`) | Cancel the active turn immediately |
+| `/steer <prompt>` | Cancel the active turn and run `<prompt>` next |
 | `/new` | Save this chat and start a fresh one |
 | `/clear` | Discard the current chat and its saved copy; other chats stay available |
 | `/history [list [N]]` | List saved chats in this workspace, newest first |
@@ -182,6 +190,8 @@ overrides: [docs/providers-and-models.md](docs/providers-and-models.md).
 ├── workspace/              # lazy development-checkout workspace (no harness state)
 └── src/
     ├── main.py             # CLI, slash commands, provider/model switching
+    ├── runtime.py          # asyncio worker-turn controller, FIFO queue, approvals
+    ├── events.py           # typed JSON-serializable turn event schema
     ├── agent.py            # slim turn loop, prompt, dispatch, public API
     ├── tool_parsing.py     # tool-call parsing, argument and message normalization
     ├── provider_calls.py   # payload prep, no-tools fallback, retries and usage

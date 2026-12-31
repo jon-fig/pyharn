@@ -17,6 +17,8 @@ and tool calls against one OpenAI-compatible endpoint.
 | Module | Responsibility |
 |---|---|
 | `src/main.py` | CLI entry point, REPL, slash commands, session persistence calls |
+| `src/runtime.py` | Asyncio interactive controller: one worker-thread turn, event queue, FIFO prompt queue, foreground approval bridge and session save |
+| `src/events.py` | Typed frozen event dataclasses (`.to_dict()` JSON wire format) shared by the agent and runtime |
 | `src/agent.py` | Slim turn orchestrator: static prompt, tool dispatch, gates, iteration loop and public API re-exports |
 | `src/tool_parsing.py` | Native/JSON/MiniMax tool-call parsing, message/argument normalization and path validation |
 | `src/provider_calls.py` | Payload preparation, no-tools flattening, timeout/retry loop and usage recording |
@@ -49,7 +51,13 @@ and tool calls against one OpenAI-compatible endpoint.
 1. **Startup** — `main.py` parses CLI flags, disables session persistence for
    `--no-session`, refuses a global interpreter, resolves the provider
    (`--provider` or `LLM_PROVIDER`), optionally switches the model, starts fresh or resumes an explicitly selected chat and prints the workspace/connection/budget summary.
-2. **User turn** — the REPL calls `run_agent(prompt, messages, provider)`.
+2. **User turn** — interactive TTY runs go through `src/runtime.py`, which executes
+   `run_agent(prompt, messages, provider, on_event=..., cancel_event=..., approval_handler=...)`
+   in a worker thread while the foreground loop keeps accepting input. Non-TTY
+   stdin keeps the synchronous REPL fallback. Streamed turns emit `text_delta`,
+   `thinking_delta`/`thinking_done` and `usage_updated`; tool calls emit
+   `tool_requested`/`tool_started`/`tool_completed`; retries and limits emit
+   `status`. Cancellation rolls history back to the pre-turn state.
 3. **Prompt assembly** — the new user message is appended to the history and the
    system prompt is built: a short static block plus root `AGENTS.md`,
    capped and placed after the static text so the
@@ -85,6 +93,40 @@ and tool calls against one OpenAI-compatible endpoint.
    notice names the reached limit. Truncated answers get a visible marker; a
    truncated tool call is never executed and the turn fails loudly (`AgentError`)
    rather than saving a fake answer as history.
+
+## Event-driven runtime and streaming
+
+Every turn emits typed events from `src/events.py` (`turn_started`, `thinking_*`,
+`text_delta`, `tool_*`, `approval_*`, `usage_updated`, `status`, `prompt_queued`,
+`queue_updated`, `turn_completed`, `turn_error`). The runtime runs at most one
+turn at a time in a worker thread via `asyncio.to_thread`; worker events cross to
+the foreground loop through an `asyncio.Queue` using `loop.call_soon_threadsafe`.
+
+- **Prompt queue** — normal text submitted while a turn runs is appended FIFO and
+  runs automatically when the active turn finishes. `/queue` lists pending
+  prompts, `/queue clear` empties them, `/cancel` (alias `/stop`) stops the active
+  turn immediately, and `/steer <prompt>` cancels the active turn and puts
+  `<prompt>` at the front of the queue. `/help` stays available.
+- **Guarded commands** — `/new`, `/clear`, `/cd`, `/history <id|delete>`, `/undo`,
+  `/compact`, `/provider`, `/model` and `/models refresh` refuse while busy with
+  `Turn in progress — wait or run /cancel first.` so they never race in-flight
+  messages, checkpoints or session files.
+- **Approvals** — the worker never reads stdin. `approval.check` routes to the
+turn-scoped handler bound on the worker thread; the foreground displays the exact
+  action and collects `[y]es once / [s]ession allow / [n]o (deny)`. EOF, empty
+  input or cancelling during approval denies the action; `/cancel` during an
+  approval prompt denies and cancels cleanly.
+- **Session saves** — `<state>/sessions/<id>.json` is saved on the foreground loop
+  after a turn completes, errors or cancels, never concurrently from the worker.
+- **Streaming** — `LLM_STREAM=1` assembles chunked text and `delta.tool_calls`
+  (preserving `extra_content` such as Gemini `thought_signature`) into the same
+  response shape as non-streaming. `stream_options` and optional provider thinking
+  fields (`THINKING_REQUEST=auto`) each have a one-shot HTTP 400 fallback.
+  Reasoning fields (`reasoning_content`, `reasoning`, `thought`) go only to the
+  event stream and are never stored or replayed in conversation history;
+  `SHOW_THINKING=0` hides them. A cancelled stream/retry closes immediately and
+  never retries; `run_command` polls its child process group and terminates it on
+  cancel.
 
 ## Workspace switching and context visibility
 

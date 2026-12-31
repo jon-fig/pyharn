@@ -70,6 +70,9 @@ Precedence per value: `NAME_*` → `AI_*` → built-in preset. See
 | `MODELS_DEV_TIMEOUT` | `8` | Fetch timeout in seconds for `models.dev`. |
 | `PYHARN_MODELS_DEV_CACHE` / `MODELS_DEV_CACHE_FILE` | `${XDG_DATA_HOME:-~/.local/share}/pyharn/models-dev-cache.json` | Shared catalog cache path override (24h TTL). |
 | `LLM_TIMEOUT` | `60` | Numeric SDK timeout in seconds. SDK retries are disabled. |
+| `LLM_STREAM` | `1` | Stream responses and assemble text/tool deltas live; `0` uses the single-response path. |
+| `SHOW_THINKING` | `1` | Display provider reasoning (`reasoning_content` / `reasoning` / `thought`) when returned; `0` hides it. Thinking is never stored in conversation history. |
+| `THINKING_REQUEST` | `off` | `off` keeps requests strictly OpenAI-compatible. `auto` sends provider-specific thinking opt-in fields only for known providers (`openrouter`, `gemini`) and retries once without the field if HTTP 400 rejects it. |
 
 Context metadata comes from the cached `models.dev` catalog unless a provider,
 model or global environment override is set. Rate limits are not configured
@@ -152,6 +155,23 @@ Every category uses `ask`, `allow` or `deny`. Non-interactive runs deny any `ask
 | `MCP_SANDBOX_ARGS` | *(empty)* | JSON list of launcher arguments, prepended before the server command. |
 
 `/undo` checkpoints live in `<state>/checkpoints/` (outside the workspace) and keep the latest 20 per workspace. They capture only files mutated by agent `write_file`/`apply_patch` calls and never run Git restore/reset commands. `run_command` side effects are not automatically rolled back.
+
+## Interactive queued prompts and cancellation
+
+On an interactive TTY, `src/runtime.py` runs each turn in a worker thread while
+the prompt stays responsive. Normal text typed during a turn is queued FIFO and
+runs automatically next. Busy-safe commands are `/queue`, `/queue clear`,
+`/cancel` (alias `/stop`), `/steer <prompt>` and `/help`. State-mutating commands
+(`/new`, `/clear`, `/cd`, `/history <id|delete>`, `/undo`, `/compact`,
+`/provider`, `/model`, `/models refresh`) refuse while busy with
+`Turn in progress — wait or run /cancel first.`
+
+Approvals are asked on the foreground terminal with
+`[y]es once / [s]ession allow / [n]o (deny)`; the worker thread never reads
+stdin. EOF, empty input or cancelling during an approval denies it. Ctrl+C
+cancels an active turn without exiting; Ctrl+C while idle exits as before.
+Session files are saved only on the foreground loop after a turn finishes.
+Non-TTY stdin keeps the synchronous fallback REPL.
 
 Note that `workspace/` is **not** a security boundary by itself; see
 [tools-and-mcp.md](tools-and-mcp.md#workspace-behaviour-and-limitations).
