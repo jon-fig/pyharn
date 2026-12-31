@@ -89,6 +89,9 @@ async def serve(
 
     def route(text: str) -> None:
         nonlocal provider
+        if text.strip().lower() == "/clear":
+            output("Display cleared (context kept).")
+            return
         if command_router is None:
             output(f"Unknown command '{text}'. Type /help.")
             return

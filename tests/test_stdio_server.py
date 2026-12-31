@@ -71,6 +71,19 @@ class JsonlProtocolTestCase(unittest.TestCase):
         self.assertEqual(result["output"], "command output")
         self.assertIn("history_count", result["state"])
 
+    def test_clear_is_busy_safe_and_returns_unchanged_state(self):
+        gate = threading.Event()
+        output, stderr = self._run(
+            '{"type":"submit","text":"slow"}\n'
+            '{"type":"command","id":"clear-1","text":"/clear"}\n'
+            '{"type":"shutdown"}\n',
+            run_agent_fn=lambda prompt, messages, **kwargs: gate.wait(0.2),
+        )
+        result = next(message for message in output if message.get("id") == "clear-1")
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["output"], "Display cleared (context kept).")
+        self.assertEqual(result["state"]["history_count"], 0)
+
     def test_stray_stdout_is_not_protocol_output(self):
         def router(text):
             print("accidental stdout noise")

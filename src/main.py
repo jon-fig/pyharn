@@ -53,7 +53,8 @@ HELP = """Commands:
   /provider         show the active provider and the other configured ones
   /provider <name>  switch provider for this session
   /new              save this chat and start fresh
-  /clear            discard this chat and its saved copy
+  /clear            clear the display without changing chat context
+  /delete           discard this chat and its saved copy, then start fresh
   /history          list saved chats; /history [open|resume|delete] ID-or-number
   /undo             revert the latest checkpoint's agent file edits
   /undo list        list checkpoints (alias /checkpoints); /undo --force overrides hash checks
@@ -292,6 +293,16 @@ def _handle_provider(argument: str, provider: str) -> str:
     return endpoint.name
 
 
+def _clear_display(*, notice: bool = True) -> None:
+    """Clears an interactive terminal without touching the conversation."""
+    if sys.stdin.isatty():
+        from prompt_toolkit.shortcuts import clear
+
+        clear()
+    if notice:
+        print("Display cleared (context kept).")
+
+
 def _handle_slash_command(user_input, provider, messages, switcher):
     """Executes one slash command; returns (provider, exit_requested)."""
     command = user_input.lower()
@@ -323,6 +334,9 @@ def _handle_slash_command(user_input, provider, messages, switcher):
     if command == "/help":
         print(HELP)
         return provider, False
+    if command == "/clear":
+        _clear_display()
+        return provider, False
 
     if verb.lower() == "/queue":
         print("No queued prompts.")
@@ -331,19 +345,23 @@ def _handle_slash_command(user_input, provider, messages, switcher):
         print("No turn in progress.")
         return provider, False
 
-    if verb.lower() in ("/history", "/clear", "/new"):
+    if verb.lower() in ("/history", "/delete", "/new"):
         try:
             if verb.lower() == "/history":
                 print(session.history_command(argument.split(), messages))
-            elif command in ("/clear", "/new"):
-                if command == "/new":
-                    save_session(messages)
-                    session.fresh()
-                else:
-                    clear_session_file()
+            elif command == "/new":
+                save_session(messages)
+                session.fresh()
                 approval.clear_session_allows()
                 messages.clear()
-                print("[Session] Starting fresh.")
+                print("Saved previous chat; started fresh.")
+            elif verb.lower() == "/delete" and not argument:
+                clear_session_file()
+                approval.clear_session_allows()
+                messages.clear()
+                session.fresh()
+                _clear_display(notice=False)
+                print("Chat deleted; started fresh.")
             else:
                 print(f"Usage: {verb}")
         except (ValueError, OSError) as exc:

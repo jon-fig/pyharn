@@ -170,13 +170,29 @@ class SessionSafetyTestCase(unittest.TestCase):
         self.assertIn("No saved chats", session.history_command([], messages))
         self.assertEqual(self.path.read_bytes(), self.original)
 
-    def test_new_preserves_chat_clear_only_discards_active(self):
+    def test_new_preserves_chat_and_delete_discards_active(self):
         def answer(prompt, messages, **kwargs):
             self.assertEqual(messages, [])
             messages.extend([{"role": "user", "content": prompt}, {"role": "assistant", "content": "ok"}])
             return "ok"
-        self._run_main([], ["save this", "/new", "discard this", "/clear", "/history", EOFError()], answer)
+        self._run_main([], ["save this", "/new", "discard this", "/delete", "/history", EOFError()], answer)
         self.assertEqual([chat["title"] for chat in session.records()], ["save this", "keep me"])
+        self.assertIn("Chat deleted; started fresh.", self.output)
+
+    def test_clear_keeps_context_and_saved_session(self):
+        messages = [{"role": "user", "content": "keep this"}]
+        session.save_session(messages)
+        session_id = session._active["id"]
+        path = session._directory() / f"{session_id}.json"
+        before = path.read_bytes()
+        provider, exiting = main_module._handle_slash_command(
+            "/clear", "ollama", messages, mock.Mock()
+        )
+        self.assertEqual(provider, "ollama")
+        self.assertFalse(exiting)
+        self.assertEqual(messages, [{"role": "user", "content": "keep this"}])
+        self.assertEqual(session._active["id"], session_id)
+        self.assertEqual(path.read_bytes(), before)
 
     def test_session_save_failure_does_not_terminate_repl(self):
         with mock.patch.object(main_module, "save_session", side_effect=OSError("disk full")):

@@ -31,10 +31,10 @@ from src.events import (
 BUSY_MESSAGE = "Turn in progress — wait or run /cancel first."
 QUEUE_PREVIEW_CHARS = 60
 
-BUSY_SAFE_COMMANDS = ("/queue", "/cancel", "/stop", "/steer", "/help")
+BUSY_SAFE_COMMANDS = ("/clear", "/queue", "/cancel", "/stop", "/steer", "/help")
 BUSY_GUARDED_VERBS = (
     "/new",
-    "/clear",
+    "/delete",
     "/cd",
     "/undo",
     "/checkpoints",
@@ -44,6 +44,7 @@ BUSY_GUARDED_VERBS = (
 )
 
 DEFAULT_HELP = """Busy-safe commands:
+  /clear            clear the display without changing chat context
   /queue            list pending queued prompts
   /queue clear      clear queued prompts
   /cancel, /stop    cancel the active turn immediately
@@ -513,6 +514,12 @@ class Runtime:
                 return
             if verb == "/help":
                 self.output(self.help_text)
+                return
+            if verb == "/clear":
+                if self.command_router is not None:
+                    self.command_router(stripped)
+                else:
+                    self.output("Display cleared (context kept).")
                 return
             if self._active and busy_guarded(verb, argument):
                 self.output(BUSY_MESSAGE)
