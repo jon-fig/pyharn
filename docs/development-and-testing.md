@@ -58,10 +58,20 @@ diagnostics to stderr. A client sends one object per line (`submit`, `command`,
 `src/runtime.py` for turns, queued prompts, approval handshakes and session
 persistence.
 
-The Rust `tui/` crate is not present in this checkout: neither `rustc` nor
-`cargo` is installed. The JSONL server is independently usable. Once Rust/Cargo
-1.88 or newer is available, a later pass can add the crate and its build/run
-instructions.
+The Rust `tui/` client requires Rust and Cargo 1.88 or newer. Build or run it
+from the repository root (arguments after `--` are forwarded to Python):
+
+```bash
+cargo build --manifest-path tui/Cargo.toml
+cargo run --manifest-path tui/Cargo.toml -- --workspace .
+```
+
+Its Rust unit suite includes a local Python JSONL smoke test; that test skips
+when the repository `.venv/bin/python` is absent.
+
+`/clear` only clears the display and keeps chat context; `/delete` removes the
+active saved chat and starts a fresh one; `/new` saves the old chat before
+starting fresh. `/delete` and `/new` cannot run during an active turn.
 
 - `python src/main.py` does not work (absolute `src.*` imports); use
   `-m src.main`.

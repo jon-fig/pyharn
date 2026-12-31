@@ -20,6 +20,8 @@ and tool calls against one OpenAI-compatible endpoint.
 | `src/runtime.py` | Asyncio interactive controller: one worker-thread turn, event queue, FIFO prompt queue, foreground approval bridge and session save |
 | `src/events.py` | Typed frozen event dataclasses (`.to_dict()` JSON wire format) shared by the agent and runtime |
 | `src/stdio_server.py` | Versioned JSON-lines stdio protocol backed by the shared runtime; protocol output is isolated from incidental stdout |
+| `tui/src/backend.rs` | Rust subprocess manager and dedicated JSONL/stdout and stderr reader threads |
+| `tui/src/app.rs`, `tui/src/ui.rs` | Rust `ratatui` state, input handling, transcript, approval modal and rendering |
 | `src/agent.py` | Slim turn orchestrator: static prompt, tool dispatch, gates, iteration loop and public API re-exports |
 | `src/tool_parsing.py` | Native/JSON/MiniMax tool-call parsing, message/argument normalization and path validation |
 | `src/provider_calls.py` | Payload preparation, no-tools flattening, timeout/retry loop and usage recording |
@@ -144,8 +146,16 @@ typed `src/events.py` objects as JSON, accepts `submit`, `command`,
 `command_result` envelopes, and reports malformed input as `protocol_error`.
 EOF and shutdown cancel active work and end with `bye`.
 
-The optional `tui/` Rust client is being introduced separately and requires
-Rust/Cargo 1.88 or newer.
+The optional `tui/` Rust client uses `ratatui 0.30.2` and the compatible
+`crossterm 0.29` backend. It launches the Python bridge as a child process;
+dedicated standard-library reader threads forward stdout JSON and buffer stderr
+while the terminal loop handles input and renders at a short poll interval.
+Build and run it with `cargo run --manifest-path tui/Cargo.toml -- --workspace .`.
+
+Session commands are intentionally distinct: `/clear` clears only the visible
+terminal/TUI transcript and is busy-safe; `/delete` removes the active archived
+chat and starts fresh, while `/new` archives the current chat and starts fresh.
+The latter two are busy-guarded.
 
 ## Workspace switching and context visibility
 

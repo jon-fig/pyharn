@@ -124,7 +124,8 @@ Then start with the environment's interpreter:
 | `/cancel` (`/stop`) | Cancel the active turn immediately |
 | `/steer <prompt>` | Cancel the active turn and run `<prompt>` next |
 | `/new` | Save this chat and start a fresh one |
-| `/clear` | Discard the current chat and its saved copy; other chats stay available |
+| `/clear` | Clear the display only; keep current context and saved chat |
+| `/delete` | Discard the current chat and saved copy, then start fresh |
 | `/history [list [N]]` | List saved chats in this workspace, newest first |
 | `/history [open\|resume\|delete] ID-or-number` | Resume or delete a listed chat |
 | `/help` | List commands |
@@ -142,11 +143,20 @@ The Phase 3 JSONL bridge is available without changing the normal REPL:
 
 It emits a `hello` envelope, typed turn events, and command results on stdout;
 send one JSON object per input line (`submit`, `command`, `approval_response`,
-`cancel`, or `shutdown`). The standalone Rust TUI is a separate `tui/` crate and
-requires Rust/Cargo 1.88 or newer. It is not included in this checkout because
-that toolchain is unavailable; see the development guide.
+`cancel`, or `shutdown`).
 
-Launches and workspace switches start fresh. Use `-c` / `--continue` to resume
+The Rust `ratatui` client is optional and requires Rust/Cargo 1.88 or newer:
+
+```bash
+cargo run --manifest-path tui/Cargo.toml -- --workspace .
+```
+
+It launches the Python JSONL bridge and forwards CLI flags after `--`.
+`cargo build --manifest-path tui/Cargo.toml` builds the standalone client.
+
+`/clear` is display-only and works during a turn. `/delete` and `/new` are
+refused while a turn is active. Launches and workspace switches start fresh.
+Use `-c` / `--continue` to resume
 the latest chat, or `-s ID` / `--session ID` for a specific ID or unique prefix.
 Non-empty chats are saved atomically in `<state>/sessions/<id>.json`. On first
 use an old `session.json` is imported into an empty archive and kept as backup.
