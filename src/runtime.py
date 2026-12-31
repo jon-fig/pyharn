@@ -266,16 +266,18 @@ class Runtime:
                     )
                 return "n"
 
-    def resolve_approval(self, answer: object) -> bool:
+    def resolve_approval(self, answer: object, request_id: str | None = None) -> bool:
         """Resolves the pending approval from the foreground thread."""
         pending = self._pending_approval
         if pending is None:
             return False
-        request_id = pending["request_id"]
+        pending_id = pending["request_id"]
+        if request_id is not None and request_id != pending_id:
+            return False
         turn_id = pending.get("turn_id") or self._current_turn_id
         decision = normalize_approval_answer(answer)
         answer_char = {"yes_once": "y", "session": "s", "deny": "n"}[decision]
-        entry = self._pop_approval(request_id)
+        entry = self._pop_approval(pending_id)
         self._pending_approval = None
         if entry is None:
             return False
@@ -284,7 +286,7 @@ class Runtime:
         waiter.set()
         self._emit_foreground(
             ApprovalResolved(
-                request_id=request_id, decision=decision, turn_id=turn_id
+                request_id=pending_id, decision=decision, turn_id=turn_id
             )
         )
         return True
