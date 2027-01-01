@@ -73,7 +73,7 @@ def chunk(delta=None, finish_reason=None, usage=None, **extra):
     return SimpleNamespace(**payload)
 
 
-def delta(content=None, reasoning_content=None, reasoning=None, thought=None, tool_calls=None):
+def delta(content=None, reasoning_content=None, reasoning=None, thought=None, tool_calls=None, extra_content=None):
     values = {}
     if content is not None:
         values["content"] = content
@@ -85,6 +85,8 @@ def delta(content=None, reasoning_content=None, reasoning=None, thought=None, to
         values["thought"] = thought
     if tool_calls is not None:
         values["tool_calls"] = tool_calls
+    if extra_content is not None:
+        values["extra_content"] = extra_content
     return SimpleNamespace(**values)
 
 
@@ -358,6 +360,43 @@ class StreamingTestCase(unittest.TestCase):
         assistant = [m for m in messages if m.get("role") == "assistant" and m.get("tool_calls")][0]
         self.assertEqual(assistant["tool_calls"][0]["extra_content"], signature)
 
+    def test_nested_extra_content_thought_is_streamed_but_not_replayed(self):
+        signature = {"google": {"thought_signature": "sig"}}
+        nested = {
+            "google": {"thought": "nested provider thought", "thought_signature": "sig"}
+        }
+        stream = FakeStream(
+            [
+                chunk(
+                    delta=delta(
+                        tool_calls=[
+                            tool_delta(
+                                index=0,
+                                call_id="call_1",
+                                name="read_file",
+                                arguments='{"path": "a.py"}',
+                                extra_content=nested,
+                            )
+                        ]
+                    )
+                ),
+                chunk(delta=delta(), finish_reason="tool_calls"),
+            ]
+        )
+        response, _, events = self._request(FakeClient([raw_response(stream)]))
+        self.assertEqual(
+            [e.text for e in events if e.type == "thinking_delta"],
+            ["nested provider thought"],
+        )
+        self.assertTrue(
+            any(e.type == "thinking_done" and e.text == "nested provider thought" for e in events)
+        )
+        call = response.choices[0].message.tool_calls[0]
+        self.assertEqual(call.extra_content, signature)
+        stored = agent._message_dict(response.choices[0].message)
+        self.assertEqual(stored["tool_calls"][0]["extra_content"], signature)
+        self.assertNotIn("nested provider thought", json.dumps(stored))
+
     def test_show_thinking_zero_suppresses_thinking_events(self):
         stream = FakeStream(
             [
@@ -423,7 +462,11 @@ class StreamingTestCase(unittest.TestCase):
         self.assertEqual(client.calls, 2)
         self.assertEqual(
             client.requests[0]["extra_body"],
-            {"google": {"thinking_config": {"include_thoughts": True}}},
+            {
+                "extra_body": {
+                    "google": {"thinking_config": {"include_thoughts": True}}
+                }
+            },
         )
         self.assertNotIn("extra_body", client.requests[1])
         self.assertTrue(any(
