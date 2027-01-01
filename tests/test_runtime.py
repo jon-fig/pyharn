@@ -248,7 +248,7 @@ class RuntimeQueueTestCase(unittest.TestCase):
                 runtime.process_line("one")
                 for command in (
                     "/new",
-                    "/clear",
+                    "/delete",
                     "/cd ..",
                     "/history #2",
                     "/history delete x",
@@ -270,10 +270,14 @@ class RuntimeQueueTestCase(unittest.TestCase):
                 output.clear()
                 runtime.process_line("/queue")
                 self.assertNotIn(BUSY_MESSAGE, "\n".join(str(x) for x in output))
+                output.clear()
+                runtime.process_line("/clear")
+                self.assertNotIn(BUSY_MESSAGE, "\n".join(str(x) for x in output))
+                self.assertEqual(routed, ["/clear"])
                 gate.set()
                 await runtime.wait_idle(timeout=2)
                 runtime.process_line("/new")
-                self.assertEqual(routed, ["/new"])
+                self.assertEqual(routed, ["/clear", "/new"])
             finally:
                 await runtime.stop()
 

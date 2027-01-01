@@ -17,6 +17,7 @@ from pathlib import Path
 
 from src import (
     approval,
+    attachments as attachments_module,
     checkpoints,
     command_runner,
     config,
@@ -423,6 +424,7 @@ def _run_turn(
     turn_id: str = "",
     on_event=None,
     cancel_event=None,
+    attachments=None,
 ) -> str:
     """Runs the agentic iteration loop for one already-started turn."""
     client, model_name = get_llm_client(provider)
@@ -433,8 +435,17 @@ def _run_turn(
     # overrides win. Rate limits stay reactive with the provider.
     budget = models.request_budget(model_name, provider)
 
-    # Append the new user message to the history
-    messages.append({"role": "user", "content": user_prompt})
+    # Append the new user message to the history. Text-only prompts stay a plain
+    # string; image attachments become OpenAI-compatible multimodal parts.
+    user_content = attachments_module.build_user_content(
+        user_prompt,
+        attachments,
+        provider=provider,
+        model_id=model_name,
+        on_event=on_event,
+        turn_id=turn_id,
+    )
+    messages.append({"role": "user", "content": user_content})
 
     # Keep the root rules fixed across the turn.
     system_prompt = build_system_prompt()
@@ -786,6 +797,7 @@ def run_agent(
     on_event=None,
     cancel_event=None,
     approval_handler=None,
+    attachments=None,
 ) -> str:
     """
     Takes a user prompt and the conversation message history, then executes
@@ -820,6 +832,7 @@ def run_agent(
                 turn_id=turn_id,
                 on_event=on_event,
                 cancel_event=cancel_event,
+                attachments=attachments,
             )
     except TurnCancelled:
         messages[:] = previous_messages

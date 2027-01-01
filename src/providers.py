@@ -46,14 +46,32 @@ def redact_url(value: str) -> str:
 
 
 def redact_error(error: object, endpoint: "Provider | None" = None) -> str:
-    """Redact configured keys and URL secrets from third-party error text."""
-    text = str(error)
-    if endpoint and endpoint.api_key:
-        text = text.replace(endpoint.api_key, "[REDACTED]")
+    """Return a short provider diagnostic with credentials and URL secrets masked."""
+    candidates = [str(error)]
+    body = getattr(error, "body", None)
+    if body:
+        candidates.append(str(body))
+    response = getattr(error, "response", None)
+    response_text = getattr(response, "text", None)
+    if response_text:
+        candidates.append(str(response_text))
+    text = next(
+        (value for value in candidates if value.strip() and value.strip() != str(error).strip()),
+        str(error),
+    )
+    secrets = {endpoint.api_key} if endpoint and endpoint.api_key else set()
+    for name, value in os.environ.items():
+        if "KEY" in name or "TOKEN" in name or "SECRET" in name:
+            if value and len(value) >= 6:
+                secrets.add(value)
+    for secret in secrets:
+        text = text.replace(secret, "[REDACTED]")
+    text = re.sub(r"(?i)(bearer\s+)[A-Za-z0-9._~+/=-]+", r"\1[REDACTED]", text)
+    text = re.sub(r"(?i)(api[_-]?key[\"']?\s*[:=]\s*[\"']?)[^\"'\s,}]+", r"\1[REDACTED]", text)
     urls = re.findall(r"https?://[^\s\"'<>]+", text)
     for url in urls:
         text = text.replace(url, redact_url(url))
-    return text
+    return text[:600] + ("…[truncated]" if len(text) > 600 else "")
 
 
 @dataclass(frozen=True)

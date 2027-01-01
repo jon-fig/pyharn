@@ -35,6 +35,12 @@ class FakeStream:
         self.closed = True
 
 
+class ExplodingStream(FakeStream):
+    def __iter__(self):
+        yield chunk(delta=delta(content="partial"))
+        raise ValueError("malformed stream")
+
+
 class FakeClient:
     def __init__(self, outcomes):
         self.outcomes = list(outcomes)
@@ -67,7 +73,7 @@ def chunk(delta=None, finish_reason=None, usage=None, **extra):
     return SimpleNamespace(**payload)
 
 
-def delta(content=None, reasoning_content=None, reasoning=None, thought=None, tool_calls=None):
+def delta(content=None, reasoning_content=None, reasoning=None, thought=None, tool_calls=None, extra_content=None):
     values = {}
     if content is not None:
         values["content"] = content
@@ -79,6 +85,8 @@ def delta(content=None, reasoning_content=None, reasoning=None, thought=None, to
         values["thought"] = thought
     if tool_calls is not None:
         values["tool_calls"] = tool_calls
+    if extra_content is not None:
+        values["extra_content"] = extra_content
     return SimpleNamespace(**values)
 
 
@@ -191,6 +199,14 @@ class StreamingTestCase(unittest.TestCase):
         self.assertEqual(len(usage_events), 1)
         self.assertEqual(usage_events[0].input_tokens, 3)
         self.assertEqual(usage_events[0].total_tokens, 5)
+
+    def test_malformed_stream_is_closed_and_propagated_as_a_turn_error_input(self):
+        stream = ExplodingStream([])
+        client = FakeClient([raw_response(stream)])
+        with self.assertRaisesRegex(ValueError, "malformed stream"):
+            self._request(client)
+        self.assertTrue(stream.closed)
+        self.assertEqual(client.calls, 1)
 
     def test_tool_call_deltas_merge_and_keep_extra_content(self):
         signature = {"google": {"thought_signature": "signed-token=="}}
@@ -344,6 +360,43 @@ class StreamingTestCase(unittest.TestCase):
         assistant = [m for m in messages if m.get("role") == "assistant" and m.get("tool_calls")][0]
         self.assertEqual(assistant["tool_calls"][0]["extra_content"], signature)
 
+    def test_nested_extra_content_thought_is_streamed_but_not_replayed(self):
+        signature = {"google": {"thought_signature": "sig"}}
+        nested = {
+            "google": {"thought": "nested provider thought", "thought_signature": "sig"}
+        }
+        stream = FakeStream(
+            [
+                chunk(
+                    delta=delta(
+                        tool_calls=[
+                            tool_delta(
+                                index=0,
+                                call_id="call_1",
+                                name="read_file",
+                                arguments='{"path": "a.py"}',
+                                extra_content=nested,
+                            )
+                        ]
+                    )
+                ),
+                chunk(delta=delta(), finish_reason="tool_calls"),
+            ]
+        )
+        response, _, events = self._request(FakeClient([raw_response(stream)]))
+        self.assertEqual(
+            [e.text for e in events if e.type == "thinking_delta"],
+            ["nested provider thought"],
+        )
+        self.assertTrue(
+            any(e.type == "thinking_done" and e.text == "nested provider thought" for e in events)
+        )
+        call = response.choices[0].message.tool_calls[0]
+        self.assertEqual(call.extra_content, signature)
+        stored = agent._message_dict(response.choices[0].message)
+        self.assertEqual(stored["tool_calls"][0]["extra_content"], signature)
+        self.assertNotIn("nested provider thought", json.dumps(stored))
+
     def test_show_thinking_zero_suppresses_thinking_events(self):
         stream = FakeStream(
             [
@@ -407,9 +460,58 @@ class StreamingTestCase(unittest.TestCase):
         )
         self.assertEqual(response.choices[0].message.content, "ok")
         self.assertEqual(client.calls, 2)
-        self.assertIn("extra_body", client.requests[0])
+        self.assertEqual(
+            client.requests[0]["extra_body"],
+            {
+                "extra_body": {
+                    "google": {"thinking_config": {"include_thoughts": True}}
+                }
+            },
+        )
         self.assertNotIn("extra_body", client.requests[1])
-        self.assertTrue(any(e.type == "status" and "thinking" in e.message for e in events))
+        self.assertTrue(any(
+            e.type == "status" and "HTTP 400" in e.message and "retrying without it" in e.message
+            for e in events
+        ))
+
+    def test_thinking_400_sdk_body_falls_back_for_streaming_and_nonstreaming(self):
+        class BadRequestError(Exception):
+            status_code = 400
+            body = {"error": {"message": "Invalid field: thinking_config"}}
+            response = SimpleNamespace(headers={})
+
+            def __str__(self):
+                return "Error code: 400"
+
+        for streaming in (True, False):
+            with self.subTest(streaming=streaming):
+                if streaming:
+                    success = raw_response(FakeStream([
+                        chunk(delta=delta(content="ok")),
+                        chunk(delta=delta(), finish_reason="stop"),
+                    ]))
+                else:
+                    response = SimpleNamespace(
+                        choices=[SimpleNamespace(
+                            message=SimpleNamespace(role="assistant", content="ok"),
+                            finish_reason="stop",
+                        )],
+                        usage=None,
+                    )
+                    success = raw_response(response)
+                client = FakeClient([BadRequestError(), success])
+                result, _, events = self._request(
+                    client, provider="gemini", THINKING_REQUEST="on",
+                    LLM_STREAM=streaming,
+                )
+                self.assertEqual(result.choices[0].message.content, "ok")
+                self.assertEqual(client.calls, 2)
+                self.assertIn("extra_body", client.requests[0])
+                self.assertNotIn("extra_body", client.requests[1])
+                self.assertTrue(any(
+                    event.type == "status" and "thinking_config" in event.message
+                    for event in events
+                ))
 
     def test_thinking_request_auto_only_opts_in_known_providers(self):
         stream = FakeStream(

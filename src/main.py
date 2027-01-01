@@ -10,6 +10,7 @@ real catalogue over GET /models.
 
 import argparse
 import asyncio
+import contextlib
 import sys
 
 from src import (
@@ -52,7 +53,9 @@ HELP = """Commands:
   /provider         show the active provider and the other configured ones
   /provider <name>  switch provider for this session
   /new              save this chat and start fresh
-  /clear            discard this chat and its saved copy
+  /rename TITLE     rename this chat (bare /rename shows current title)
+  /clear            clear the display without changing chat context
+  /delete           discard this chat and its saved copy, then start fresh
   /history          list saved chats; /history [open|resume|delete] ID-or-number
   /undo             revert the latest checkpoint's agent file edits
   /undo list        list checkpoints (alias /checkpoints); /undo --force overrides hash checks
@@ -291,6 +294,16 @@ def _handle_provider(argument: str, provider: str) -> str:
     return endpoint.name
 
 
+def _clear_display(*, notice: bool = True) -> None:
+    """Clears an interactive terminal without touching the conversation."""
+    if sys.stdin.isatty():
+        from prompt_toolkit.shortcuts import clear
+
+        clear()
+    if notice:
+        print("Display cleared (context kept).")
+
+
 def _handle_slash_command(user_input, provider, messages, switcher):
     """Executes one slash command; returns (provider, exit_requested)."""
     command = user_input.lower()
@@ -322,6 +335,18 @@ def _handle_slash_command(user_input, provider, messages, switcher):
     if command == "/help":
         print(HELP)
         return provider, False
+    if command == "/clear":
+        _clear_display()
+        return provider, False
+    if verb.lower() == "/rename":
+        try:
+            if argument:
+                print(session.rename(argument))
+            else:
+                print(f"Current title: {session.current_title()}. Usage: /rename <new title>")
+        except (ValueError, OSError) as exc:
+            print(f"Rename failed: {exc}")
+        return provider, False
 
     if verb.lower() == "/queue":
         print("No queued prompts.")
@@ -330,19 +355,27 @@ def _handle_slash_command(user_input, provider, messages, switcher):
         print("No turn in progress.")
         return provider, False
 
-    if verb.lower() in ("/history", "/clear", "/new"):
+    if verb.lower() in ("/history", "/delete", "/new"):
         try:
             if verb.lower() == "/history":
-                print(session.history_command(argument.split(), messages))
-            elif command in ("/clear", "/new"):
-                if command == "/new":
-                    save_session(messages)
-                    session.fresh()
-                else:
-                    clear_session_file()
+                result = session.history_command(argument.split(), messages)
+                if result.startswith("Chat deleted; started fresh."):
+                    approval.clear_session_allows()
+                    _clear_display(notice=False)
+                print(result)
+            elif command == "/new":
+                save_session(messages)
+                session.fresh()
                 approval.clear_session_allows()
                 messages.clear()
-                print("[Session] Starting fresh.")
+                print("Saved previous chat; started fresh.")
+            elif verb.lower() == "/delete" and not argument:
+                clear_session_file()
+                approval.clear_session_allows()
+                messages.clear()
+                session.fresh()
+                _clear_display(notice=False)
+                print("Chat deleted; started fresh.")
             else:
                 print(f"Usage: {verb}")
         except (ValueError, OSError) as exc:
@@ -534,6 +567,11 @@ def main():
         help="target directory (default: cwd; source checkout: workspace/)",
     )
     parser.add_argument(
+        "--protocol",
+        choices=("jsonl",),
+        help="use a versioned JSON-lines stdio protocol instead of the REPL",
+    )
+    parser.add_argument(
         "--debug-tokens",
         action="store_true",
         help="log approximate vs. reported token usage and rate-limit headroom",
@@ -569,6 +607,11 @@ def main():
         help="print the providers configured in this environment and exit",
     )
     args = parser.parse_args()
+    if args.protocol == "jsonl":
+        protocol_stdout = sys.__stdout__
+        with contextlib.redirect_stdout(sys.stderr):
+            _run_jsonl(args, protocol_stdout)
+        return
 
     # Disable both directions of persistence before anything can touch the file:
     # history loading below, and the save/clear paths in the REPL and at exit.
@@ -645,6 +688,58 @@ def main():
         save_session(messages)
     except OSError as exc:
         print(f"[Session Warning] Could not save conversation: {exc}")
+
+
+def _run_jsonl(args, protocol_stdout):
+    """Initializes the same harness state, then hands control to the JSONL bridge."""
+    from src import stdio_server
+
+    set_session_enabled(not args.no_session)
+    try:
+        config.validate_config()
+        config.initialize_runtime(args.workspace)
+        config.require_supported_interpreter()
+    except (ValueError, OSError, RuntimeError) as exc:
+        raise SystemExit(f"[Configuration Error] {exc}") from exc
+
+    if args.debug_tokens:
+        config.DEBUG_TOKENS = True
+    provider = providers.normalize(args.provider or config.LLM_PROVIDER)
+    try:
+        providers.resolve(provider)
+    except ValueError as exc:
+        raise SystemExit(f"[Provider Error] {exc}") from exc
+    if args.model:
+        try:
+            models.set_active(args.model, provider)
+        except ValueError as exc:
+            raise SystemExit(f"--model: {exc}") from exc
+    try:
+        session.migrate()
+        messages = (
+            load_session(args.session)
+            if args.resume_latest or args.session is not None
+            else []
+        )
+    except (OSError, ValueError) as exc:
+        raise SystemExit(f"[Session] {exc}") from exc
+
+    switcher = WorkspaceSwitcher()
+    repo_context.load_rules()
+    context_view.reset()
+
+    def route(text):
+        nonlocal provider
+        provider, should_exit = _handle_slash_command(text, provider, messages, switcher)
+        return provider, should_exit
+
+    stdio_server.run(
+        messages=messages,
+        provider=provider,
+        output_stream=protocol_stdout,
+        command_router=route,
+        help_text=HELP,
+    )
 
 
 if __name__ == "__main__":

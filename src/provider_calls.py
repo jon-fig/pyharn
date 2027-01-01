@@ -204,6 +204,39 @@ def _thinking_piece(value) -> str:
     return ""
 
 
+def _extra_content_thinking(value) -> str:
+    """Reads thought text nested in provider extra_content, never signatures."""
+    if isinstance(value, dict):
+        parts: list[str] = []
+        for key, item in value.items():
+            if key in ("thought_signature", "thoughtSignature"):
+                continue
+            if key in _THINKING_FIELDS:
+                part = _thinking_piece(item)
+                if part:
+                    parts.append(part)
+            elif isinstance(item, (dict, list, tuple)):
+                parts.append(_extra_content_thinking(item))
+        return "".join(parts)
+    if isinstance(value, (list, tuple)):
+        return "".join(_extra_content_thinking(item) for item in value)
+    return ""
+
+
+def _clean_extra_content(value):
+    """Removes thinking text from stored metadata while keeping signatures."""
+    if isinstance(value, dict):
+        cleaned = {}
+        for key, item in value.items():
+            if key in _THINKING_FIELDS:
+                continue
+            cleaned[key] = _clean_extra_content(item)
+        return cleaned
+    if isinstance(value, list):
+        return [_clean_extra_content(item) for item in value]
+    return value
+
+
 def _extract_thinking(obj) -> str:
     if obj is None:
         return ""
@@ -214,6 +247,9 @@ def _extract_thinking(obj) -> str:
         piece = _thinking_piece(value)
         if piece:
             return piece
+    extra = _field(obj, "extra_content")
+    if extra is not None:
+        return _extra_content_thinking(extra)
     return ""
 
 
@@ -322,9 +358,27 @@ def _consume_stream(
                         record["arguments"] += (
                             arguments if isinstance(arguments, str) else str(arguments)
                         )
+                if reasoning == "":
+                    call_extra = _field(call, "extra_content")
+                    if call_extra is not None:
+                        call_thinking = _extra_content_thinking(call_extra)
+                        if call_thinking:
+                            reasoning = call_thinking
+                            thinking_parts.append(call_thinking)
+                            if thinking_enabled:
+                                _emit(
+                                    on_event,
+                                    ThinkingDelta(
+                                        iteration=iteration,
+                                        text=call_thinking,
+                                        turn_id=turn_id,
+                                    ),
+                                )
                 extra = _field(call, "extra_content")
                 if extra is not None:
-                    record["extra_content"] = copy.deepcopy(extra)
+                    record["extra_content"] = _clean_extra_content(
+                        copy.deepcopy(extra)
+                    )
             choice_finish = _field(choice, "finish_reason")
             if choice_finish is not None:
                 finish_reason = choice_finish
@@ -376,6 +430,13 @@ def _emit_nonstream_thinking(
         return
     message = _field(choices[0], "message")
     thinking = _extract_thinking(message)
+    if not thinking:
+        for call in _field(message, "tool_calls") or []:
+            extra = _field(call, "extra_content")
+            if extra is not None:
+                thinking = _extra_content_thinking(extra)
+                if thinking:
+                    break
     if thinking and _thinking_events_enabled():
         _emit(
             on_event,
@@ -389,6 +450,8 @@ def _emit_nonstream_thinking(
 
 _THINKING_OPT_INS = {
     "openrouter": {"extra_body": {"reasoning": {"enabled": True}}},
+    # Live Gemini OpenAI-compatible endpoint requires this double-nested shape:
+    # extra_body={"extra_body": {"google": {"thinking_config": ...}}}.
     "gemini": {
         "extra_body": {
             "extra_body": {
@@ -400,7 +463,9 @@ _THINKING_OPT_INS = {
 
 
 def _thinking_opt_in(provider: str) -> dict:
-    if str(getattr(config, "THINKING_REQUEST", "off")).strip().lower() != "auto":
+    if str(getattr(config, "THINKING_REQUEST", "off")).strip().lower() not in (
+        "auto", "on", "enabled", "yes", "true", "1"
+    ):
         return {}
     return copy.deepcopy(_THINKING_OPT_INS.get(providers.normalize(provider), {}))
 
@@ -491,9 +556,13 @@ def _flatten_messages(messages: list) -> list[dict]:
             )
             continue
         clean_role = role if role in ("system", "user", "assistant") else "user"
-        flattened.append(
-            {"role": clean_role, "content": message.get("content", "")}
-        )
+        content = message.get("content", "")
+        if isinstance(content, list):
+            # Plain-text fallback cannot carry image parts; keep readable text.
+            from src import attachments as attachments_module
+
+            content = attachments_module.message_text(message)
+        flattened.append({"role": clean_role, "content": content})
     return flattened
 
 
@@ -718,7 +787,8 @@ def _request_completion(
                 raise
             status = getattr(exc, "status_code", None)
             headers = getattr(getattr(exc, "response", None), "headers", None) or {}
-            error_text = providers.redact_error(exc).lower()
+            error_detail = providers.redact_error(exc)
+            error_text = error_detail.lower()
 
             overflow = status == 413 or (status in (400, 422) and any(
                 marker in error_text for marker in ("context_length_exceeded", "maximum context length",
@@ -777,16 +847,15 @@ def _request_completion(
                 status == 400
                 and use_thinking_opt_in
                 and not thinking_opt_in_retried
-                and _parameter_rejected(
-                    error_text,
-                    ("thinking", "reasoning", "extra_body", "include_thoughts", "google"),
-                )
             ):
                 thinking_opt_in_retried = True
                 use_thinking_opt_in = False
+                reason = error_detail.replace("\n", " ").strip()
+                if len(reason) > 180:
+                    reason = reason[:177] + "…"
                 _status(
                     on_event,
-                    "[Agent] HTTP 400; retry 1/1 now without the thinking request field.",
+                    f"Provider rejected thinking parameter (HTTP 400: {reason}); retrying without it.",
                     turn_id,
                 )
                 continue

@@ -1,0 +1,128 @@
+#!/usr/bin/env bash
+# Single-command pyharn launcher: Rust TUI by default, Python REPL with --cli.
+set -euo pipefail
+
+script="$0"
+while [ -L "$script" ]; do
+  link_dir="$(cd -P "$(dirname "$script")" && pwd)"
+  target="$(readlink "$script")"
+  case "$target" in
+    /*) script="$target" ;;
+    *) script="$link_dir/$target" ;;
+  esac
+done
+repo="$(cd -P "$(dirname "$script")/.." && pwd)"
+caller_pwd="$PWD"
+
+mode="${PYHARN_MODE:-tui}"
+cli_flag=0
+help_flag=0
+has_workspace=0
+args=()
+
+while [ "$#" -gt 0 ]; do
+  arg="$1"
+  shift
+  case "$arg" in
+    --cli)
+      cli_flag=1
+      ;;
+    -h|--help)
+      help_flag=1
+      args+=("$arg")
+      ;;
+    --workspace|-C)
+      has_workspace=1
+      value="${1:-}"
+      if [ "$#" -gt 0 ]; then
+        shift
+        case "$value" in
+          ""|/*) ;;
+          *) value="$caller_pwd/$value" ;;
+        esac
+        args+=("$arg" "$value")
+      else
+        args+=("$arg")
+      fi
+      ;;
+    --workspace=*)
+      has_workspace=1
+      value="${arg#--workspace=}"
+      case "$value" in
+        ""|/*) ;;
+        *) value="$caller_pwd/$value" ;;
+      esac
+      args+=("--workspace=$value")
+      ;;
+    -C*)
+      has_workspace=1
+      value="${arg#-C}"
+      case "$value" in
+        ""|/*) ;;
+        *) value="$caller_pwd/$value" ;;
+      esac
+      args+=("-C$value")
+      ;;
+    *)
+      args+=("$arg")
+      ;;
+  esac
+done
+
+if [ "$cli_flag" -eq 1 ]; then
+  mode="cli"
+fi
+
+if [ "$help_flag" -eq 1 ] && [ "$mode" != "cli" ]; then
+  cat <<EOF
+Usage: pyharn [OPTIONS] [--cli]
+
+Launch the pyharn Rust TUI by default, or the Python REPL with --cli.
+
+Options:
+  --cli              Launch the Python REPL directly via .venv/bin/python -m src.main
+  --workspace PATH   Target workspace (default: current working directory)
+  -C PATH            Short form of --workspace
+  -h, --help         Show this launcher help
+
+Environment:
+  PYHARN_MODE=cli    Same effect as --cli
+  PYHARN_PYTHON      Override the Python interpreter used by the TUI backend
+
+Examples:
+  bin/pyharn
+  bin/pyharn --workspace /path/to/repo
+  bin/pyharn --cli --provider gemini
+  ln -s "\$PWD/bin/pyharn" ~/.local/bin/pyharn
+EOF
+  exit 0
+fi
+
+if [ "$has_workspace" -eq 0 ]; then
+  args=(--workspace "$caller_pwd" ${args[@]+"${args[@]}"})
+fi
+
+if [ "$mode" = "cli" ]; then
+  python_bin="$repo/.venv/bin/python"
+  if [ ! -x "$python_bin" ]; then
+    echo "pyharn: Python environment not found at $python_bin" >&2
+    echo "Run 'uv sync --locked' from $repo first." >&2
+    exit 1
+  fi
+  export PYTHONPATH="$repo${PYTHONPATH:+:$PYTHONPATH}"
+  exec "$python_bin" -m src.main ${args[@]+"${args[@]}"}
+fi
+
+release_bin="$repo/tui/target/release/pyharn-tui"
+debug_bin="$repo/tui/target/debug/pyharn-tui"
+if [ -x "$release_bin" ]; then
+  binary="$release_bin"
+elif [ -x "$debug_bin" ]; then
+  binary="$debug_bin"
+else
+  echo "pyharn: no built TUI binary found." >&2
+  echo "Build one first: cargo build --release --manifest-path \"$repo/tui/Cargo.toml\"" >&2
+  echo "Or use the Python REPL: \"$repo/bin/pyharn\" --cli" >&2
+  exit 1
+fi
+exec "$binary" ${args[@]+"${args[@]}"}

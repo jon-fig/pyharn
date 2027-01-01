@@ -258,6 +258,20 @@ class DiagnosticRedactionTestCase(unittest.TestCase):
         self.assertNotIn("pw", result)
         self.assertNotIn("key=abc", result)
 
+    def test_sdk_status_body_is_preserved_and_credentials_are_redacted(self):
+        endpoint = providers.Provider(
+            name="custom", label="Custom", base_url="https://host/v1",
+            api_key="api-secret", api_key_source="CUSTOM_API_KEY",
+            default_model="model", local=False,
+        )
+        error = type("BadRequestError", (Exception,), {
+            "body": {"error": {"message": "Invalid key api-secret at https://host/v1?token=abc"}},
+        })("Error code: 400")
+        result = providers.redact_error(error, endpoint)
+        self.assertIn("Invalid key", result)
+        self.assertNotIn("api-secret", result)
+        self.assertNotIn("token=abc", result)
+
 
 if __name__ == "__main__":
     unittest.main()
