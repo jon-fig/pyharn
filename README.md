@@ -123,7 +123,9 @@ Then start with the environment's interpreter:
 | `/queue` / `/queue clear` | List or clear pending queued prompts while a turn runs |
 | `/cancel` (`/stop`) | Cancel the active turn immediately |
 | `/steer <prompt>` | Cancel the active turn and run `<prompt>` next |
+| `/detach [n\|all]` | TUI: remove a pending image attachment (or all) |
 | `/new` | Save this chat and start a fresh one |
+| `/rename TITLE` | Rename this chat; keeps the title across saves (bare `/rename` shows title/usage) |
 | `/clear` | Clear the display only; keep current context and saved chat |
 | `/delete` | Discard the current chat and saved copy, then start fresh |
 | `/history [list [N]]` | List saved chats in this workspace, newest first |
@@ -153,8 +155,46 @@ cargo run --manifest-path tui/Cargo.toml -- --workspace .
 
 It launches the Python JSONL bridge and forwards CLI flags after `--`.
 `cargo build --manifest-path tui/Cargo.toml` builds the standalone client.
+`cargo build --release --manifest-path tui/Cargo.toml` builds the preferred release binary.
 
-`/clear` is display-only and works during a turn. `/delete` and `/new` are
+The single-command launcher picks the release binary if present, else the debug
+binary, keeps the caller's current directory as the default `--workspace`, and
+follows symlinks back to this repository:
+
+```bash
+./bin/pyharn
+./bin/pyharn --cli --provider gemini   # Python REPL via .venv/bin/python
+ln -s "$PWD/bin/pyharn" ~/.local/bin/pyharn
+```
+
+`--cli` or `PYHARN_MODE=cli` uses `.venv/bin/python -m src.main` and forwards
+remaining arguments. If neither TUI binary is built, the launcher prints the
+build command instead of failing obscurely. `./bin/pyharn --help` shows the
+launcher options.
+
+In the TUI, left-drag highlights transcript text; release keeps the highlight.
+Press `Ctrl+C` to copy the selection while preserving your draft, or `y` with an
+empty composer. `Esc` or right-click clears it; plain left-click still toggles
+`▸ Thought`. Copy uses an OS tool plus OSC 52 for VS Code, SSH and tmux.
+`Ctrl+V` or `Alt+V` probes clipboard MIME types asynchronously and attaches images
+or pastes text. On Linux install `wl-clipboard` (Arch: `sudo pacman -S wl-clipboard`)
+for Wayland or `xclip` for X11. Clipboard commands have a 1.5-second timeout.
+Terminal `Ctrl+Shift+V` bracketed text paste preserves line breaks; the composer
+wraps and grows up to six lines, scrolling to keep the cursor visible.
+Bracketed-pasted local image paths attach chips; VS Code file drops may arrive
+as ordinary path text. Limits are 4 images per
+message and 10 MiB per image; use `/detach [n|all]`, `Backspace` on an empty
+composer, or `Alt+Backspace` to remove chips. Assistant replies render fenced
+code blocks, diff highlighting, headings, inline spans and lists with hanging
+indents. When the workspace has saved chats, a slim tab strip below the header
+shows `+` and recent session pills (`<title> ×`); clicking a pill replays that
+chat into the transcript, clicking `×` deletes it, and `+` starts a new chat.
+Inline image data URLs stay intact for the active turn but saved
+session files replace them with readable `[attached image: ...]` placeholders.
+
+`/rename` updates the active saved title immediately, or remembers a title for
+an empty chat until its first save. `/clear` is display-only and works during a
+turn. `/delete`, `/new`, and `/rename` are
 refused while a turn is active. Launches and workspace switches start fresh.
 Use `-c` / `--continue` to resume
 the latest chat, or `-s ID` / `--session ID` for a specific ID or unique prefix.
@@ -206,6 +246,7 @@ overrides: [docs/providers-and-models.md](docs/providers-and-models.md).
 ```
 .
 ├── .env.example
+├── bin/pyharn              # single-command launcher (TUI or --cli Python REPL)
 ├── docs/                   # the documentation described below
 ├── pyproject.toml          # direct dependencies and optional data extra
 ├── uv.lock                 # full resolved dependency graph
@@ -214,6 +255,7 @@ overrides: [docs/providers-and-models.md](docs/providers-and-models.md).
 └── src/
     ├── main.py             # CLI, slash commands, provider/model switching
     ├── runtime.py          # asyncio worker-turn controller, FIFO queue, approvals
+    ├── attachments.py      # image validation, multimodal content and session placeholders
     ├── events.py           # typed JSON-serializable turn event schema
     ├── agent.py            # slim turn loop, prompt, dispatch, public API
     ├── tool_parsing.py     # tool-call parsing, argument and message normalization

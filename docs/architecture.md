@@ -20,8 +20,12 @@ and tool calls against one OpenAI-compatible endpoint.
 | `src/runtime.py` | Asyncio interactive controller: one worker-thread turn, event queue, FIFO prompt queue, foreground approval bridge and session save |
 | `src/events.py` | Typed frozen event dataclasses (`.to_dict()` JSON wire format) shared by the agent and runtime |
 | `src/stdio_server.py` | Versioned JSON-lines stdio protocol backed by the shared runtime; protocol output is isolated from incidental stdout |
+| `src/attachments.py` | Image magic-byte validation, multimodal content parts, token-safe placeholders and session sanitization |
+| `bin/pyharn` | Launcher resolving the repo root through symlinks, picking the TUI binary or `--cli` Python REPL |
 | `tui/src/backend.rs` | Rust subprocess manager and dedicated JSONL/stdout and stderr reader threads |
-| `tui/src/app.rs`, `tui/src/ui.rs` | Rust `ratatui` state, input handling, transcript, approval modal and rendering |
+| `tui/src/app.rs`, `tui/src/ui.rs` | Rust `ratatui` state, input handling, transcript selection, attachment chips, approval modal and rendering |
+| `tui/src/clipboard.rs` | OS clipboard/OSC 52 copy, image clipboard probe, temp image store and pasted-path parsing |
+| `tui/src/markdown.rs` | Zero-dependency UTF-8-safe Markdown and diff renderer |
 | `src/agent.py` | Slim turn orchestrator: static prompt, tool dispatch, gates, iteration loop and public API re-exports |
 | `src/tool_parsing.py` | Native/JSON/MiniMax tool-call parsing, message/argument normalization and path validation |
 | `src/provider_calls.py` | Payload preparation, no-tools flattening, timeout/retry loop and usage recording |
@@ -141,7 +145,8 @@ per line, while incidental application output is redirected to stderr.
 
 The server first sends a `hello` object with protocol version 1 and active
 workspace/provider/model/budget/sandbox/session metadata. It then forwards the
-typed `src/events.py` objects as JSON, accepts `submit`, `command`,
+typed `src/events.py` objects as JSON, accepts `submit` (with an optional
+`attachments` array of `{path, mime_type, name}`), `command`,
 `approval_response`, `cancel` and `shutdown` messages, returns correlated
 `command_result` envelopes, and reports malformed input as `protocol_error`.
 EOF and shutdown cancel active work and end with `bye`.
@@ -150,12 +155,46 @@ The optional `tui/` Rust client uses `ratatui 0.30.2` and the compatible
 `crossterm 0.29` backend. It launches the Python bridge as a child process;
 dedicated standard-library reader threads forward stdout JSON and buffer stderr
 while the terminal loop handles input and renders at a short poll interval.
-Build and run it with `cargo run --manifest-path tui/Cargo.toml -- --workspace .`.
+Build and run it with `cargo run --manifest-path tui/Cargo.toml -- --workspace .`,
+or use the single-command `./bin/pyharn` launcher (`--cli` for the Python REPL).
+The TUI enables bracketed paste and mouse capture, selects/copies transcript text
+from rendered line coordinates, probes clipboard images on `Ctrl+V`/`Alt+V`, attaches
+pasted image paths as chips, and renders assistant Markdown/diff output without
+new dependencies. On submit, the Python backend validates attachment magic
+bytes/size/count, builds multimodal content parts only when images are present,
+counts a fixed token estimate per image instead of base64 characters, and strips
+inline image blobs to readable placeholders before saving session JSON. Gemini
+thinking opt-in sends the verified double-nested
+`extra_body={"extra_body":{"google":{"thinking_config":{"include_thoughts":true}}}}`
+shape and still retries once without it on HTTP 400.
+
+Clipboard MIME discovery and byte retrieval run on workers with bounded child
+process waits (1.5 seconds per invocation), using `wl-paste` from `wl-clipboard`
+on Wayland or `xclip` TARGETS on X11. Results return to the UI through a channel.
+Text paste normalizes CRLF/CR to LF; a shared cell/byte layout wraps the composer,
+caps it at six visible lines and keeps the cursor in view. Left-drag only selects;
+`Ctrl+C` (or `y` with an empty composer) deliberately copies, while Esc/right-click
+clears the highlight.
+
+`/rename TITLE` sanitizes and persists the active chat title (100-character cap).
+Empty chats remember a pending title until saved. Subsequent saves preserve
+titles; `/rename` is busy-guarded and command-result state refreshes tab labels.
 
 Session commands are intentionally distinct: `/clear` clears only the visible
 terminal/TUI transcript and is busy-safe; `/delete` removes the active archived
 chat and starts fresh, while `/new` archives the current chat and starts fresh.
-The latter two are busy-guarded.
+The latter two are busy-guarded. `/history delete` removes an inactive saved
+file without touching the active chat, or resets the chat when it targets the
+active session. `hello` and `command_result.state` carry up to five newest
+workspace sessions as `recent_sessions`; a first save of a new chat also emits a
+lightweight `state` update. Successful `/history open|resume` replies include a
+sanitized user/assistant `transcript` (no system prompt, tool payloads or inline
+image data URLs) so the TUI replayed conversation appears immediately. The Rust
+TUI renders those sessions as a one-line tab strip below the header (`+`,
+pills, `×`), with width-aware `+N` overflow and mouse hitboxes that dispatch
+`/new`, `/history open` and `/history delete` while respecting busy and approval
+guards. Release builds use `cargo build --release --locked --manifest-path
+tui/Cargo.toml`, and `bin/pyharn` prefers that binary.
 
 ## Workspace switching and context visibility
 

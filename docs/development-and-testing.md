@@ -46,6 +46,15 @@ Always start it with the venv's interpreter, as a module:
 .venv/bin/python -m src.main                  # POSIX
 ```
 
+Or use the single-command launcher (TUI by default, Python REPL with `--cli`):
+
+```bash
+./bin/pyharn --help
+./bin/pyharn --workspace /path/to/repo
+./bin/pyharn --cli
+ln -s "$PWD/bin/pyharn" ~/.local/bin/pyharn
+```
+
 For a client that speaks the JSON-lines protocol instead of the console REPL:
 
 ```bash
@@ -63,15 +72,35 @@ from the repository root (arguments after `--` are forwarded to Python):
 
 ```bash
 cargo build --manifest-path tui/Cargo.toml
+cargo build --release --locked --manifest-path tui/Cargo.toml
 cargo run --manifest-path tui/Cargo.toml -- --workspace .
 ```
 
+The launcher prefers `tui/target/release/pyharn-tui` when present. When the
+workspace has saved chats, the TUI shows a slim recent-session tab strip below
+the header: click a pill to replay that chat, `×` to delete it, or `+` to start
+a new chat.
+
 Its Rust unit suite includes a local Python JSONL smoke test; that test skips
-when the repository `.venv/bin/python` is absent.
+when the repository `.venv/bin/python` is absent. The launcher smoke check is
+`./bin/pyharn --help`; `--cli` uses `.venv/bin/python -m src.main` and forwards
+remaining flags. In the TUI, left-drag selects without copying; `Ctrl+C` copies
+the selection without losing the draft, or use `y` with an empty composer.
+Plain left-click toggles `▸ Thought`; `Esc`/right-click clears the selection.
+`Ctrl+V`/`Alt+V` probes clipboard MIME types on a worker and attaches images or
+pastes text. Linux requires `wl-clipboard` (`sudo pacman -S wl-clipboard` on Arch)
+or `xclip`; each subprocess times out after 1.5 seconds. Bracketed paste preserves
+newlines, and the composer wraps/grows to six lines with cursor-follow scrolling.
+Bracketed paste of local image paths attaches chips
+(`/detach [n|all]`, `Backspace` on an empty composer, or `Alt+Backspace`).
+Images are capped at 4 per message and 10 MiB each.
 
 `/clear` only clears the display and keeps chat context; `/delete` removes the
 active saved chat and starts a fresh one; `/new` saves the old chat before
 starting fresh. `/delete` and `/new` cannot run during an active turn.
+`/rename TITLE` persists a sanitized custom title and refreshes the active tab;
+an empty chat retains it until the first save. It is also busy-guarded.
+Bare `/rename` reports the current title and usage.
 
 - `python src/main.py` does not work (absolute `src.*` imports); use
   `-m src.main`.
@@ -115,6 +144,7 @@ session saves) and the compact TTY renderer.
 |---|---|
 | `tests/test_agent_limits.py` | Iteration limits, per-turn tool-call cap, duplicate-call handling, honest final no-tools notice/prompt |
 | `tests/test_approval.py` | Unified ask/allow/deny policy, prompts, session scope, legacy install alias, headless deny |
+| `tests/test_attachments.py` | Image magic bytes/caps, multimodal content parts, token estimates, session placeholders, protocol submit and multimodal cancellation rollback |
 | `tests/test_argument_validation.py` | Harness-side argument validation and workspace path errors |
 | `tests/test_checkpoints.py` | Per-turn file snapshots, Git/non-Git undo, hash refusal, `run_command` side-effect note, list/bounds |
 | `tests/test_command_runner.py` | `run_command` cwd containment, command/argv execution, JSON result, truncation, approval gate, timeout/KeyboardInterrupt process-group cleanup |
@@ -135,6 +165,7 @@ session saves) and the compact TTY renderer.
 | `tests/test_sandbox.py` | bwrap flags/env/network toggle, trusted/restricted labels, fail-closed probes, optional live smoke check |
 | `tests/test_repo_tools.py` | Native glob/grep/read_file/apply_patch/git behavior, ignored-path search, empty path normalization, containment, truncation and failure paths |
 | `tests/test_session_safety.py` | `--no-session` never loads, saves or clears the real session file |
+| `tests/test_session_strip.py` | Workspace `recent_sessions`, sanitized `/history open` replay, active/inactive delete semantics, state updates, busy guards and `/cd` refresh |
 | `tests/test_runtime_paths.py` | Side-effect-free config import, CLI workspace selection, dev fallback, external state and resolved path guards |
 | `tests/test_tokenization.py` | Tokenizer resolution, explicit specs, fallbacks, caching |
 | `tests/test_tool_call_parsing.py` | Native, bare-JSON and MiniMax text tool-call parsing |
