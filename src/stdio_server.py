@@ -10,7 +10,7 @@ import sys
 import uuid
 from typing import TextIO
 
-from src import config, models, providers, sandbox, session
+from src import attachments, config, models, providers, sandbox, session
 from src.runtime import BUSY_MESSAGE, Runtime
 
 PROTOCOL_VERSION = 1
@@ -51,13 +51,15 @@ def _state(messages: list, provider: str) -> dict:
         ),
         "session_id": _session_id(),
         "history_count": len(messages),
+        "recent_sessions": session.recent_sessions(),
+        "session_title": session.current_title(),
     }
 
 
 def _is_failed_output(output: str) -> bool:
     lowered = output.strip().lower()
     return lowered.startswith(
-        ("unknown command", "usage:", "workspace switch failed", BUSY_MESSAGE.lower())
+        ("unknown command", "usage:", "workspace switch failed", "rename failed:", BUSY_MESSAGE.lower())
     )
 
 
@@ -110,6 +112,12 @@ async def serve(
     def emit_event(event) -> None:
         writer.send(event.to_dict())
 
+    def emit_state_update() -> None:
+        writer.send({
+            "type": "state",
+            "state": _state(messages, runtime.provider),
+        })
+
     runtime = Runtime(
         messages,
         provider,
@@ -119,6 +127,7 @@ async def serve(
         output=output,
         on_event=emit_event,
         save_session_fn=save_session_fn,
+        on_state_change=emit_state_update,
     )
     await runtime.start()
     endpoint = providers.resolve(provider)
@@ -135,6 +144,7 @@ async def serve(
         "sandbox": "bwrap" if sandbox.is_restricted() else "trusted",
         "history_count": len(messages),
         "session_id": _session_id(),
+        "recent_sessions": session.recent_sessions(),
     }
     writer.send(hello)
 
@@ -195,7 +205,15 @@ async def serve(
 
             is_command = kind == "command" or text.lstrip().startswith("/")
             if not is_command:
-                runtime.process_line(text)
+                submit_attachments = []
+                raw_attachments = request.get("attachments")
+                if raw_attachments not in (None, []):
+                    try:
+                        submit_attachments = attachments.validate_attachments(raw_attachments)
+                    except ValueError as exc:
+                        writer.send({"type": "protocol_error", "error": str(exc)})
+                        continue
+                runtime.process_line(text, attachments=submit_attachments)
                 continue
 
             request_id = str(request.get("id") or uuid.uuid4().hex)
@@ -210,16 +228,19 @@ async def serve(
             command_output = "".join(chunks).strip()
             current_provider = runtime.provider
             state = _state(messages, current_provider)
-            writer.send(
-                {
-                    "type": "command_result",
-                    "id": request_id,
-                    "command": text,
-                    "ok": not _is_failed_output(command_output),
-                    "output": command_output,
-                    "state": state,
-                }
-            )
+            result = {
+                "type": "command_result",
+                "id": request_id,
+                "command": text,
+                "ok": not _is_failed_output(command_output),
+                "output": command_output,
+                "state": state,
+            }
+            if command_output.startswith("Opened "):
+                result["transcript"] = session.replay_transcript(messages)
+            elif command_output.startswith("Chat deleted; started fresh."):
+                result["transcript"] = []
+            writer.send(result)
     finally:
         await finish()
         writer.send({"type": "bye"})

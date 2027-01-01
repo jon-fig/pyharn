@@ -53,6 +53,7 @@ HELP = """Commands:
   /provider         show the active provider and the other configured ones
   /provider <name>  switch provider for this session
   /new              save this chat and start fresh
+  /rename TITLE     rename this chat (bare /rename shows current title)
   /clear            clear the display without changing chat context
   /delete           discard this chat and its saved copy, then start fresh
   /history          list saved chats; /history [open|resume|delete] ID-or-number
@@ -337,6 +338,15 @@ def _handle_slash_command(user_input, provider, messages, switcher):
     if command == "/clear":
         _clear_display()
         return provider, False
+    if verb.lower() == "/rename":
+        try:
+            if argument:
+                print(session.rename(argument))
+            else:
+                print(f"Current title: {session.current_title()}. Usage: /rename <new title>")
+        except (ValueError, OSError) as exc:
+            print(f"Rename failed: {exc}")
+        return provider, False
 
     if verb.lower() == "/queue":
         print("No queued prompts.")
@@ -348,7 +358,11 @@ def _handle_slash_command(user_input, provider, messages, switcher):
     if verb.lower() in ("/history", "/delete", "/new"):
         try:
             if verb.lower() == "/history":
-                print(session.history_command(argument.split(), messages))
+                result = session.history_command(argument.split(), messages)
+                if result.startswith("Chat deleted; started fresh."):
+                    approval.clear_session_allows()
+                    _clear_display(notice=False)
+                print(result)
             elif command == "/new":
                 save_session(messages)
                 session.fresh()

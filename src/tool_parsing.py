@@ -52,9 +52,32 @@ _MINIMAX_PARAM_RE = re.compile(
 THINKING_FIELDS = ("reasoning_content", "reasoning", "thought")
 
 
+def _clean_extra_content(value):
+    """Drops reasoning text from extra_content while keeping opaque signatures."""
+    if isinstance(value, dict):
+        return {
+            key: _clean_extra_content(item)
+            for key, item in value.items()
+            if key not in THINKING_FIELDS
+        }
+    if isinstance(value, list):
+        return [_clean_extra_content(item) for item in value]
+    return value
+
+
 def _strip_thinking(entry: dict) -> dict:
     """Drops provider reasoning text so it is never stored or replayed."""
-    return {key: value for key, value in entry.items() if key not in THINKING_FIELDS}
+    cleaned = {
+        key: value for key, value in entry.items() if key not in THINKING_FIELDS
+    }
+    calls = cleaned.get("tool_calls")
+    if isinstance(calls, list):
+        for call in calls:
+            if isinstance(call, dict) and "extra_content" in call:
+                call["extra_content"] = _clean_extra_content(call["extra_content"])
+    if "extra_content" in cleaned:
+        cleaned["extra_content"] = _clean_extra_content(cleaned["extra_content"])
+    return cleaned
 
 
 def _message_dict(message) -> dict:
@@ -88,7 +111,7 @@ def _message_dict(message) -> dict:
             }
             extra = getattr(call, "extra_content", None)
             if extra is not None:
-                entry["extra_content"] = extra
+                entry["extra_content"] = _clean_extra_content(extra)
             normalised["tool_calls"].append(entry)
     return normalised
 

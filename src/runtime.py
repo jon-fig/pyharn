@@ -33,6 +33,7 @@ QUEUE_PREVIEW_CHARS = 60
 
 BUSY_SAFE_COMMANDS = ("/clear", "/queue", "/cancel", "/stop", "/steer", "/help")
 BUSY_GUARDED_VERBS = (
+    "/rename",
     "/new",
     "/delete",
     "/cd",
@@ -104,6 +105,7 @@ class Runtime:
         output=None,
         on_event=None,
         save_session_fn=None,
+        on_state_change=None,
     ) -> None:
         self.messages = messages if messages is not None else []
         self.provider = provider
@@ -113,12 +115,14 @@ class Runtime:
         self.output = output or print
         self.on_event = on_event
         self._save_session = save_session_fn or session.save_session
+        self._on_state_change = on_state_change
 
         self._queue: collections.deque[dict] = collections.deque()
         self._active = False
         self._active_prompt = ""
         self._active_turn_id = ""
         self._active_task: asyncio.Task | None = None
+        self._active_attachments: list = []
         self.cancel_event: threading.Event | None = None
         self._started_monotonic = 0.0
         self._pre_turn_messages: list = []
@@ -293,15 +297,16 @@ class Runtime:
         return True
 
     # ---------------------------------------------------------------- queue
-    def _make_entry(self, prompt: str) -> dict:
+    def _make_entry(self, prompt: str, attachments=None) -> dict:
         return {
             "id": uuid.uuid4().hex[:8],
             "preview": preview_text(prompt),
             "prompt": prompt,
+            "attachments": list(attachments or []),
         }
 
-    def queue_prompt(self, prompt: str) -> dict:
-        entry = self._make_entry(prompt)
+    def queue_prompt(self, prompt: str, attachments=None) -> dict:
+        entry = self._make_entry(prompt, attachments)
         self._queue.append(entry)
         pending = self.pending_prompts()
         turn_id = self._current_turn_id
@@ -334,15 +339,15 @@ class Runtime:
             self.cancel_event.set()
         return True
 
-    def steer(self, prompt: str) -> bool:
+    def steer(self, prompt: str, attachments=None) -> bool:
         prompt = str(prompt or "").strip()
         if not prompt:
             self.output("Usage: /steer <prompt>")
             return False
         if not self._active:
-            self._start_turn(prompt)
+            self._start_turn(prompt, attachments)
             return True
-        entry = self._make_entry(prompt)
+        entry = self._make_entry(prompt, attachments)
         self.cancel_active()
         self._queue.appendleft(entry)
         pending = self.pending_prompts()
@@ -360,12 +365,13 @@ class Runtime:
         return True
 
     # --------------------------------------------------------------- turns
-    def _start_turn(self, prompt: str) -> None:
+    def _start_turn(self, prompt: str, attachments=None) -> None:
         loop = self._ensure_loop()
         if loop is None:
             raise RuntimeError("Runtime needs a running asyncio loop")
         self._active = True
         self._active_prompt = prompt
+        self._active_attachments = list(attachments or [])
         self._active_turn_id = f"turn-{uuid.uuid4().hex[:12]}"
         self._current_turn_id = self._active_turn_id
         self._pre_turn_messages = list(self.messages)
@@ -390,14 +396,20 @@ class Runtime:
             run_agent_fn = agent_module.run_agent
         elapsed = lambda: round((time.monotonic() - started) * 1000, 1)
         turn_id = self._current_turn_id
+        kwargs = {
+            "on_event": self._emit_from_worker,
+            "cancel_event": self.cancel_event,
+            "approval_handler": self._approval_bridge,
+        }
+        attachments = list(self._active_attachments)
+        if attachments:
+            kwargs["attachments"] = attachments
         try:
             result = run_agent_fn(
                 prompt,
                 self.messages,
                 provider=self.provider,
-                on_event=self._emit_from_worker,
-                cancel_event=self.cancel_event,
-                approval_handler=self._approval_bridge,
+                **kwargs,
             )
         except KeyboardInterrupt:
             if not self._terminal_emitted:
@@ -448,12 +460,25 @@ class Runtime:
             self.resolve_approval("n")
         if self._turn_cancelled:
             self.messages[:] = self._pre_turn_messages
+        before_id = session._active["id"] if session._active_here() else None
         try:
-            self._save_session(self.messages)
+            saved = self._save_session(self.messages)
         except OSError as exc:
             self.output(
                 f"\n[Session Warning] Could not save conversation: {exc}"
             )
+        else:
+            if (
+                self._on_state_change is not None
+                and isinstance(saved, dict)
+                and saved.get("id") != before_id
+            ):
+                try:
+                    self._on_state_change()
+                except OSError as exc:
+                    self.output(
+                        f"\n[Session Warning] Could not refresh state: {exc}"
+                    )
         self._pending_approval = None
         self.cancel_event = None
         if self._queue:
@@ -461,7 +486,7 @@ class Runtime:
             self._emit_foreground(
                 QueueUpdated(pending=self.pending_prompts(), turn_id=self._current_turn_id)
             )
-            self._start_turn(entry["prompt"])
+            self._start_turn(entry["prompt"], entry.get("attachments"))
 
     # ------------------------------------------------------------- commands
     def _queue_summary(self) -> str:
@@ -473,12 +498,16 @@ class Runtime:
             lines.append(f"  {index}. {item['preview']}  [{item['id']}]")
         return "\n".join(lines)
 
-    def process_line(self, user_input: str) -> None:
+    def process_line(self, user_input: str, attachments=None) -> None:
         """Consumes one foreground input line."""
         text = str(user_input or "")
         stripped = text.strip()
+        attachments = list(attachments or [])
 
         if self._pending_approval is not None:
+            if stripped.lower().split(maxsplit=1)[:1] == ["/rename"]:
+                self.output(BUSY_MESSAGE)
+                return
             if stripped.lower() in ("/cancel", "/stop"):
                 self.resolve_approval("n")
                 self.cancel_active()
@@ -531,12 +560,12 @@ class Runtime:
             return
 
         if self._active:
-            entry = self.queue_prompt(stripped)
+            entry = self.queue_prompt(stripped, attachments)
             self.output(
                 f"[Queued] {entry['preview']} ({len(self._queue)} pending)"
             )
             return
-        self._start_turn(stripped)
+        self._start_turn(stripped, attachments)
 
     # ------------------------------------------------------------- waiting
     async def wait_idle(self, timeout: float | None = None) -> None:

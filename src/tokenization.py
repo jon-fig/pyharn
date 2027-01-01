@@ -374,11 +374,50 @@ def _serialize(value: Any) -> tuple[str, bool]:
     return json.dumps(value, default=str, ensure_ascii=False), False
 
 
+# A fixed conservative estimate per image instead of counting base64 characters.
+# Multimodal payloads store images as inline data URLs, whose character length
+# has no relation to the provider's actual vision token cost.
+IMAGE_TOKEN_ESTIMATE = 768
+
+
+def _strip_image_payloads(value: Any) -> tuple[Any, int]:
+    """Replaces inline image data URLs with a placeholder and counts images."""
+    if isinstance(value, str):
+        if value.startswith("data:image/") and ";base64," in value:
+            return "[image]", 1
+        return value, 0
+    if isinstance(value, dict):
+        cleaned = {}
+        images = 0
+        for key, item in value.items():
+            cleaned_item, count = _strip_image_payloads(item)
+            cleaned[key] = cleaned_item
+            images += count
+        return cleaned, images
+    if isinstance(value, (list, tuple)):
+        cleaned_items = []
+        images = 0
+        for item in value:
+            cleaned_item, count = _strip_image_payloads(item)
+            cleaned_items.append(cleaned_item)
+            images += count
+        return cleaned_items, images
+    return value, 0
+
+
 def request_characters(payload: Any, tool_schemas: Any = None) -> int:
-    """Characters in the serialised request, the basis of every local estimate."""
-    characters = len(_serialize(payload)[0])
+    """Characters in the serialised request, the basis of every local estimate.
+
+    Inline image data URLs are replaced by a fixed equivalent so one pasted
+    screenshot does not dominate tokenizer calibration.
+    """
+    clean_payload, images = _strip_image_payloads(payload)
+    characters = len(_serialize(clean_payload)[0])
+    characters += int(images * IMAGE_TOKEN_ESTIMATE * DEFAULT_CHARS_PER_TOKEN)
     if tool_schemas:
-        characters += len(_serialize(tool_schemas)[0])
+        clean_tools, tool_images = _strip_image_payloads(tool_schemas)
+        characters += len(_serialize(clean_tools)[0])
+        characters += int(tool_images * IMAGE_TOKEN_ESTIMATE * DEFAULT_CHARS_PER_TOKEN)
     return characters
 
 
@@ -387,13 +426,20 @@ def estimate_value(value: Any, model_id: str | None = None, provider: str | None
 
     A string counted with an exact tokenizer is exact. A structured payload is
     always marked approximate because chat framing, message separators and tool
-    wrappers are not represented by the raw tokenizer.
+    wrappers are not represented by the raw tokenizer. Multimodal list content
+    counts its text plus a fixed estimate per image instead of raw base64 bytes.
     """
-    text, is_text = _serialize(value)
+    clean_value, images = _strip_image_payloads(value)
+    text, is_text = _serialize(clean_value)
     tokenizer = resolve_tokenizer(model_id, provider)
-    tokens = tokenizer.count(text)
-    exact = bool(is_text and tokenizer.exact)
-    note = "" if exact else ("chat framing estimated" if tokenizer.exact else "character-based fallback")
+    tokens = tokenizer.count(text) + images * IMAGE_TOKEN_ESTIMATE
+    exact = bool(is_text and tokenizer.exact and images == 0)
+    if exact:
+        note = ""
+    elif images:
+        note = "image tokens estimated"
+    else:
+        note = "chat framing estimated" if tokenizer.exact else "character-based fallback"
     return TokenEstimate(tokens=tokens, exact=exact, tokenizer=tokenizer.name, note=note)
 
 

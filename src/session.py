@@ -8,15 +8,17 @@ import uuid
 from datetime import datetime
 from pathlib import Path
 
-from src import config, context_view
+from src import attachments, config, context_view
 
 _enabled = True
 _active = None
+_pending_title = None
 
 
 def fresh():
-    global _active
+    global _active, _pending_title
     _active = None
+    _pending_title = None
     context_view.reset()
 
 
@@ -34,16 +36,54 @@ def _directory():
     return config.SESSION_FILE.parent / "sessions"
 
 
-def _record(messages, timestamp, session_id=None):
+def _clean_title(value, limit=100) -> str:
+    text = "".join(ch if ch.isprintable() else " " for ch in str(value or ""))
+    return " ".join(text.split())[:limit] or "Untitled"
+
+
+def current_title() -> str:
+    return _clean_title(_active["title"]) if _active_here() else (_pending_title or "Untitled")
+
+
+def rename(title: str) -> str:
+    """Rename atomically, or remember a title until the first saved turn."""
+    global _active, _pending_title
+    cleaned = " ".join("".join(ch if ch.isprintable() else " " for ch in title).split())[:100]
+    if not cleaned:
+        raise ValueError("Title must contain printable text.")
+    if _active_here():
+        record = dict(_active, title=cleaned, updated_at=time.time())
+        if _enabled:
+            _write(record)
+        _active = record
+    else:
+        _pending_title = cleaned
+    return f"Renamed chat to: {cleaned}"
+
+
+def _record(messages, timestamp, session_id=None, title_source=None):
     stamp = datetime.fromtimestamp(timestamp).strftime("%Y%m%d-%H%M%S")
-    title = next((str(m.get("content", "")) for m in messages if m.get("role") == "user"), "")
+    source = messages if title_source is None else title_source
+    title = next(
+        (
+            attachments.message_text(m, include_images=False)
+            for m in source
+            if m.get("role") == "user"
+        ),
+        "",
+    )
     return {"id": session_id or f"{stamp}-{uuid.uuid4().hex[:8]}",
             "workspace": str(config.WORKSPACE_DIR), "created_at": timestamp,
-            "updated_at": timestamp, "title": " ".join(title.split())[:60] or "Untitled",
+            "updated_at": timestamp, "title": _clean_title(title),
             "messages": list(messages)}
 
 
 def _write(record):
+    # Inline image data URLs never go to disk; keep saved sessions tiny.
+    record = dict(
+        record,
+        messages=attachments.sanitize_for_session(record.get("messages", [])),
+    )
     directory = _directory()
     directory.mkdir(parents=True, exist_ok=True)
     fd, name = tempfile.mkstemp(dir=directory)
@@ -97,25 +137,60 @@ def records():
     return sorted(chats, key=lambda chat: (chat["updated_at"], chat["id"]), reverse=True)
 
 
+def recent_sessions(limit: int = 5) -> list[dict]:
+    """Compact newest-first list of saved chats for the current workspace."""
+    if limit <= 0:
+        return []
+    return [
+        {
+            "id": chat["id"],
+            "title": _clean_title(chat.get("title")),
+            "updated_at": chat["updated_at"],
+            "message_count": chat.get("count", 0),
+        }
+        for chat in records()[:limit]
+    ]
+
+
+def replay_transcript(messages: list) -> list[dict]:
+    """Readable user/assistant turns for resumes; omits tools and data URLs."""
+    turns = []
+    for message in attachments.sanitize_for_session(messages):
+        if not isinstance(message, dict):
+            continue
+        role = message.get("role")
+        if role not in ("user", "assistant"):
+            continue
+        text = attachments.message_text(message, include_images=True).strip()
+        if text:
+            turns.append({"role": role, "content": text})
+    return turns
+
+
 def _active_here():
     return _active and _active["workspace"] == str(config.WORKSPACE_DIR)
 
 
-def save_session(messages: list) -> None:
+def save_session(messages: list) -> dict | None:
     global _active
     if not _enabled or not any(m.get("role") == "user" for m in messages):
-        return
-    if _active_here() and messages == _active["messages"]:
-        return
+        return None
+    saved_messages = attachments.sanitize_for_session(messages)
+    if _active_here() and saved_messages == _active["messages"]:
+        return None
     migrate()
     now = time.time()
     if _active_here():
-        record = _record(messages, now, _active["id"])
+        record = _record(saved_messages, now, _active["id"], title_source=messages)
         record["created_at"] = _active["created_at"]
+        record["title"] = _active["title"]
     else:
-        record = _record(messages, now)
+        record = _record(saved_messages, now, title_source=messages)
+        if _pending_title:
+            record["title"] = _pending_title
     _write(record)
     _active = record
+    return record
 
 
 def _select(chats, selector, by_index):
@@ -134,7 +209,7 @@ def _select(chats, selector, by_index):
 
 
 def _resume(selected):
-    global _active
+    global _active, _pending_title
     path = _directory() / (selected["id"] + ".json")
     chat = json.loads(path.read_text(encoding="utf-8"))
     messages = chat["messages"]
@@ -163,6 +238,7 @@ def _resume(selected):
         else:
             path.unlink(missing_ok=True)
     _active = chat if clean else None
+    _pending_title = None
     context_view.reset()
     return clean
 
@@ -213,6 +289,7 @@ def history_command(args, messages):
         if _active_here() and _active["id"] == chat["id"]:
             messages.clear()
             fresh()
+            return "Chat deleted; started fresh."
         return f"Deleted {chat['id']}."
     save_session(messages)
     messages[:] = _resume(chat)
