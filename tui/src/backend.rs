@@ -1,3 +1,4 @@
+use crate::app::Attachment;
 use crate::protocol::{self, BackendMessage};
 use serde_json::json;
 use std::collections::VecDeque;
@@ -68,6 +69,25 @@ pub fn forwarded_args(args: impl IntoIterator<Item = String>) -> Vec<String> {
     args.into_iter().collect()
 }
 
+pub fn submit_message(text: &str, attachments: &[Attachment]) -> serde_json::Value {
+    let mut message = json!({"type":"submit", "text":text});
+    if !attachments.is_empty() {
+        message["attachments"] = serde_json::Value::Array(
+            attachments
+                .iter()
+                .map(|attachment| {
+                    json!({
+                        "path": attachment.path.to_string_lossy(),
+                        "mime_type": attachment.mime_type,
+                        "name": attachment.name
+                    })
+                })
+                .collect(),
+        );
+    }
+    message
+}
+
 impl Backend {
     pub fn spawn(cli_args: Vec<String>) -> io::Result<Self> {
         let root = repo_root();
@@ -111,7 +131,15 @@ impl Backend {
     }
 
     pub fn submit(&mut self, text: &str) -> io::Result<()> {
-        self.send(json!({"type":"submit", "text":text}))
+        self.submit_with_attachments(text, &[])
+    }
+
+    pub fn submit_with_attachments(
+        &mut self,
+        text: &str,
+        attachments: &[Attachment],
+    ) -> io::Result<()> {
+        self.send(submit_message(text, attachments))
     }
 
     pub fn command(&mut self, id: u64, text: &str) -> io::Result<()> {
@@ -273,5 +301,23 @@ mod tests {
     fn arguments_are_forwarded_without_rewriting() {
         let args = vec!["--workspace".into(), ".".into(), "--no-session".into()];
         assert_eq!(forwarded_args(args.clone()), args);
+    }
+
+    #[test]
+    fn submit_json_omits_empty_attachments_and_includes_full_entries() {
+        let plain = submit_message("hello", &[]);
+        assert_eq!(plain, json!({"type":"submit", "text":"hello"}));
+        assert!(plain.get("attachments").is_none());
+        let attachment = Attachment {
+            path: PathBuf::from("/tmp/ui.png"),
+            mime_type: "image/png".into(),
+            name: "ui.png".into(),
+            size: 123,
+        };
+        let with = submit_message("look", &[attachment]);
+        assert_eq!(with["type"], "submit");
+        assert_eq!(with["attachments"][0]["path"], "/tmp/ui.png");
+        assert_eq!(with["attachments"][0]["mime_type"], "image/png");
+        assert_eq!(with["attachments"][0]["name"], "ui.png");
     }
 }

@@ -3,6 +3,74 @@ use std::io::{self, BufRead, BufReader, Write};
 
 pub const PROTOCOL_VERSION: u64 = 1;
 
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct RecentSession {
+    pub id: String,
+    pub title: String,
+    pub updated_at: f64,
+    pub message_count: usize,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ReplayTurn {
+    pub role: String,
+    pub content: String,
+}
+
+pub fn recent_sessions(state: &Value) -> Vec<RecentSession> {
+    state
+        .get("recent_sessions")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| {
+                    let id = item.get("id")?.as_str()?.to_owned();
+                    let title = item
+                        .get("title")
+                        .and_then(Value::as_str)
+                        .unwrap_or("Untitled")
+                        .to_owned();
+                    let updated_at = item
+                        .get("updated_at")
+                        .and_then(Value::as_f64)
+                        .unwrap_or(0.0);
+                    let message_count = item
+                        .get("message_count")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0) as usize;
+                    Some(RecentSession {
+                        id,
+                        title,
+                        updated_at,
+                        message_count,
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+pub fn transcript_turns(message: &Value) -> Option<Vec<ReplayTurn>> {
+    let array = message.get("transcript")?.as_array()?;
+    Some(
+        array
+            .iter()
+            .filter_map(|turn| {
+                let role = turn.get("role")?.as_str()?;
+                if role != "user" && role != "assistant" {
+                    return None;
+                }
+                let content = turn.get("content")?.as_str()?.to_owned();
+                Some(ReplayTurn {
+                    role: role.to_owned(),
+                    content,
+                })
+            })
+            .collect(),
+    )
+}
+
 #[derive(Debug, Default, serde::Deserialize)]
 #[serde(default)]
 pub struct Envelope {
@@ -123,6 +191,53 @@ mod tests {
         for request in requests {
             assert!(parse_line(&request.to_string()).is_ok());
         }
+    }
+
+    #[test]
+    fn decodes_recent_sessions_and_replay_transcripts_with_backward_compat() {
+        let hello = serde_json::json!({
+            "type":"hello",
+            "recent_sessions":[
+                {"id":"s2","title":"newest","updated_at":200.0,"message_count":4},
+                {"id":"s1","title":"older","updated_at":100.0,"message_count":2}
+            ]
+        });
+        let parsed = recent_sessions(&hello);
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].id, "s2");
+        assert_eq!(parsed[0].title, "newest");
+        assert_eq!(parsed[0].message_count, 4);
+        assert!((parsed[0].updated_at - 200.0).abs() < f64::EPSILON);
+
+        let legacy = serde_json::json!({"type":"hello","provider":"openai"});
+        assert!(recent_sessions(&legacy).is_empty());
+        let legacy_result = serde_json::json!({
+            "type":"command_result",
+            "state":{"session_id":null,"history_count":0}
+        });
+        assert!(recent_sessions(&legacy_result["state"]).is_empty());
+
+        let result = serde_json::json!({
+            "type":"command_result",
+            "state":{
+                "session_id":"s2",
+                "recent_sessions":[
+                    {"id":"s2","title":"newest","updated_at":200.0,"message_count":4}
+                ]
+            },
+            "transcript":[
+                {"role":"user","content":"hi"},
+                {"role":"assistant","content":"hello"}
+            ]
+        });
+        assert_eq!(recent_sessions(&result["state"])[0].id, "s2");
+        let turns = transcript_turns(&result).unwrap();
+        assert_eq!(turns.len(), 2);
+        assert_eq!(turns[0].role, "user");
+        assert_eq!(turns[1].content, "hello");
+        assert!(transcript_turns(&legacy_result).is_none());
+        let empty_delete = serde_json::json!({"type":"command_result","transcript":[]});
+        assert_eq!(transcript_turns(&empty_delete).unwrap().len(), 0);
     }
 
     #[test]

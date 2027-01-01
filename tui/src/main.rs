@@ -1,5 +1,7 @@
 mod app;
 mod backend;
+mod clipboard;
+mod markdown;
 mod protocol;
 mod ui;
 
@@ -8,12 +10,17 @@ use backend::Backend;
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 use ratatui::crossterm::{
-    event::{self, DisableMouseCapture, EnableMouseCapture, Event, KeyEventKind},
+    event::{
+        self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
+        Event, KeyEventKind,
+    },
     execute,
     terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode},
 };
 use std::io::{self, Stdout};
 use std::panic;
+use std::sync::mpsc;
+use std::thread;
 use std::time::Duration;
 
 pub struct TerminalSession {
@@ -24,7 +31,12 @@ impl TerminalSession {
     pub fn enter() -> io::Result<Self> {
         enable_raw_mode()?;
         let mut stdout = io::stdout();
-        if let Err(error) = execute!(stdout, EnterAlternateScreen, EnableMouseCapture) {
+        if let Err(error) = execute!(
+            stdout,
+            EnterAlternateScreen,
+            EnableMouseCapture,
+            EnableBracketedPaste
+        ) {
             let _ = disable_raw_mode();
             return Err(error);
         }
@@ -47,7 +59,13 @@ impl Drop for TerminalSession {
 
 fn cleanup_terminal() {
     let _ = disable_raw_mode();
-    let _ = execute!(io::stdout(), DisableMouseCapture, LeaveAlternateScreen);
+    let _ = execute!(
+        io::stdout(),
+        DisableBracketedPaste,
+        DisableMouseCapture,
+        LeaveAlternateScreen
+    );
+    clipboard::cleanup_session_temp_dir();
 }
 
 fn install_panic_hook() {
@@ -58,9 +76,37 @@ fn install_panic_hook() {
     }));
 }
 
-fn apply_action(action: Action, backend: &mut Backend, app: &mut App) -> bool {
+enum ClipboardEvent {
+    Read(Result<clipboard::ClipboardData, clipboard::ReadError>),
+    Copied(String, bool),
+}
+
+fn apply_action(
+    action: Action,
+    backend: &mut Backend,
+    app: &mut App,
+    clipboard_tx: &mpsc::Sender<ClipboardEvent>,
+) -> bool {
     let result = match action {
+        Action::ReadClipboard => {
+            let send = clipboard_tx.clone();
+            thread::spawn(move || {
+                let _ = send.send(ClipboardEvent::Read(clipboard::read_clipboard()));
+            });
+            return false;
+        }
+        Action::Copy(text) => {
+            let send = clipboard_tx.clone();
+            thread::spawn(move || {
+                let copied = clipboard::copy_with_os_tools(text.as_bytes());
+                let _ = send.send(ClipboardEvent::Copied(text, copied));
+            });
+            return false;
+        }
         Action::Submit(text) => backend.submit(&text),
+        Action::SubmitAttachments { text, attachments } => {
+            backend.submit_with_attachments(&text, &attachments)
+        }
         Action::Command { id, text } => backend.command(id, &text),
         Action::Approval {
             request_id,
@@ -95,9 +141,20 @@ fn run() -> io::Result<()> {
     let args = backend::forwarded_args(std::env::args().skip(1));
     let mut backend = Backend::spawn(args)?;
     let mut app = App::default();
+    let (clipboard_tx, clipboard_rx) = mpsc::channel();
     let mut terminal = TerminalSession::enter()?;
 
     while !app.quit {
+        while let Ok(event) = clipboard_rx.try_recv() {
+            match event {
+                ClipboardEvent::Read(result) => app.apply_clipboard(result),
+                ClipboardEvent::Copied(text, copied) => {
+                    let outcome =
+                        clipboard::copy_text_with(&text, &mut io::stdout(), &mut |_| copied);
+                    app.status = outcome.notice();
+                }
+            }
+        }
         while let Some(message) = backend.try_recv() {
             match message {
                 protocol::BackendMessage::Json(value) => app.apply_message(&value),
@@ -138,14 +195,24 @@ fn run() -> io::Result<()> {
                 Event::Key(key) if key.kind != KeyEventKind::Release => {
                     let actions = app.handle_key(key);
                     for action in actions {
-                        if apply_action(action, &mut backend, &mut app) {
+                        if apply_action(action, &mut backend, &mut app, &clipboard_tx) {
                             app.quit = true;
                             break;
                         }
                     }
                 }
                 Event::Mouse(mouse) => {
-                    app.handle_mouse(mouse.kind, mouse.column, mouse.row);
+                    let (actions, _) =
+                        app.handle_mouse_actions(mouse.kind, mouse.column, mouse.row);
+                    for action in actions {
+                        if apply_action(action, &mut backend, &mut app, &clipboard_tx) {
+                            app.quit = true;
+                            break;
+                        }
+                    }
+                }
+                Event::Paste(text) => {
+                    app.handle_paste(&text);
                 }
                 _ => {}
             }
